@@ -11,7 +11,7 @@ import versions from '../versions.json' with { type: 'json' };
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
-const builds = [
+const providerBuilds = [
   {
     id: 'chatgpt',
     name: 'ChatGPT Prompt Queue',
@@ -64,6 +64,22 @@ const builds = [
     runAt: 'document-idle',
     entry: 'providers/notebook.js',
     outfile: `${config.outputDir}/notebook.user.js`,
+  },
+];
+
+const builds = [
+  ...providerBuilds,
+  {
+    id: 'all',
+    name: 'AI Prompt Queue',
+    description: 'A userscript to manage prompt queues for AI chats.',
+    matches: providerBuilds.flatMap(({ matches }) => matches),
+    excludes: providerBuilds.flatMap(({ excludes }) => excludes),
+    icon: 'https://www.google.com/s2/favicons?sz=64&domain=chatgpt.com',
+    grants: ['none'],
+    runAt: 'document-idle',
+    entry: 'providers/all.js',
+    outfile: `${config.outputDir}/all.user.js`,
   },
 ];
 

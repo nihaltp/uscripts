@@ -2,7 +2,8 @@
   "AI_Queue": {
     "chatgpt": "3.5.0",
     "gemini": "3.5.0",
-    "notebook": "1.0.0"
+    "notebook": "1.0.0",
+    "all": "0.0.1"
   },
   "google-forms-saver": "1.2.0"
 }

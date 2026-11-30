@@ -48,4 +48,6 @@ export const chatgptProvider = createProvider({
   maxRetries: 0,
 });
 
-bootstrapQueueApp(chatgptProvider);
+if (DOMAINS.includes(globalThis.location?.hostname.toLowerCase())) {
+  bootstrapQueueApp(chatgptProvider);
+}

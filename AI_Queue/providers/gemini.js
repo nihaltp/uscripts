@@ -34,4 +34,6 @@ export const geminiProvider = createProvider({
   toolbarButtonClass: 'pq-toolbar',
 });
 
-bootstrapQueueApp(geminiProvider);
+if (DOMAINS.includes(globalThis.location?.hostname.toLowerCase())) {
+  bootstrapQueueApp(geminiProvider);
+}

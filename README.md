@@ -70,6 +70,10 @@
 
 </details>
 
+## AI Prompt Queue
+
+[AI Prompt Queue (All Providers)](https://raw.githubusercontent.com/nihaltp/uscripts/main/AI_Queue/dist/all.user.js) - A single userscript for ChatGPT, Gemini, and Gemini Notebook.
+
 ## <img src="https://www.google.com/s2/favicons?sz=64&domain=chatgpt.com" width="20" height="20" alt=""> ChatGPT
 
 [ChatGPT Prompt Queue](https://raw.githubusercontent.com/nihaltp/uscripts/main/AI_Queue/dist/chatgpt.user.js) - A script to manage multiple AI conversations in a queue, allowing you to switch between them and keep track of their status.

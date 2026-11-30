@@ -7,6 +7,7 @@ This folder contains the source for the AI_Queue userscripts.
 - [`chatgpt.user.js`](https://raw.githubusercontent.com/nihaltp/uscripts/main/AI_Queue/dist/chatgpt.user.js) is the userscript for ChatGPT.
 - [`gemini.user.js`](https://raw.githubusercontent.com/nihaltp/uscripts/main/AI_Queue/dist/gemini.user.js) is the userscript for Gemini.
 - [`notebook.user.js`](https://raw.githubusercontent.com/nihaltp/uscripts/main/AI_Queue/dist/notebook.user.js) is the userscript for Gemini Notebook (formerly NotebookLM).
+- [`all.user.js`](https://raw.githubusercontent.com/nihaltp/uscripts/main/AI_Queue/dist/all.user.js) supports all three providers in one userscript.
 
 ## Layout
 
