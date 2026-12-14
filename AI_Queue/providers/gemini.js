@@ -1,5 +1,6 @@
 import { createProvider } from './provider-base.js';
 import { bootstrapQueueApp } from '../core/bootstrap.js';
+import { shouldBootstrapProvider } from './activation.js';
 
 const STORAGE_KEY = 'pq-gemini-queue';
 const DOMAINS = ['gemini.google.com'];
@@ -34,6 +35,9 @@ export const geminiProvider = createProvider({
   toolbarButtonClass: 'pq-toolbar',
 });
 
-if (DOMAINS.includes(globalThis.location?.hostname.toLowerCase())) {
+if (
+  shouldBootstrapProvider() &&
+  DOMAINS.includes(globalThis.location?.hostname.toLowerCase())
+) {
   bootstrapQueueApp(geminiProvider);
 }

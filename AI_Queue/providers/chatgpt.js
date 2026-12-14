@@ -1,6 +1,7 @@
 import { createProvider } from './provider-base.js';
 import { bootstrapQueueApp } from '../core/bootstrap.js';
 import { error } from '../core/logging.js';
+import { shouldBootstrapProvider } from './activation.js';
 
 const STORAGE_KEY = 'pq-chatgpt-queue';
 const DOMAINS = ['chatgpt.com', 'chat.openai.com'];
@@ -48,6 +49,9 @@ export const chatgptProvider = createProvider({
   maxRetries: 0,
 });
 
-if (DOMAINS.includes(globalThis.location?.hostname.toLowerCase())) {
+if (
+  shouldBootstrapProvider() &&
+  DOMAINS.includes(globalThis.location?.hostname.toLowerCase())
+) {
   bootstrapQueueApp(chatgptProvider);
 }

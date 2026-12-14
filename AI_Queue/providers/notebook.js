@@ -1,5 +1,6 @@
 import { createProvider } from './provider-base.js';
 import { bootstrapQueueApp } from '../core/bootstrap.js';
+import { shouldBootstrapProvider } from './activation.js';
 
 const STORAGE_KEY = 'pq-notebook-queue';
 const DOMAINS = ['notebook.google.com', 'notebooklm.google.com'];
@@ -34,6 +35,9 @@ export const notebookProvider = createProvider({
   toolbarButtonClass: 'pq-toolbar',
 });
 
-if (DOMAINS.includes(globalThis.location?.hostname.toLowerCase())) {
+if (
+  shouldBootstrapProvider() &&
+  DOMAINS.includes(globalThis.location?.hostname.toLowerCase())
+) {
   bootstrapQueueApp(notebookProvider);
 }

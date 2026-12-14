@@ -8,6 +8,7 @@ import prettier from 'prettier';
 
 import { config } from '../config.js';
 import versions from '../versions.json' with { type: 'json' };
+import { ALL_BUNDLE_FLAG, ALL_BUNDLE_MARKER } from './providers/activation.js';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -88,6 +89,11 @@ async function buildAll() {
     const matchLines = app.matches.map((m) => `// @match        ${m}`).join('\n');
     const excludeLines = app.excludes.map((e) => `// @exclude      ${e}`).join('\n');
     const grantLines = app.grants.map((g) => `// @grant        ${g}`).join('\n');
+    const activationPrelude =
+      app.id === 'all'
+        ? `globalThis[${JSON.stringify(ALL_BUNDLE_FLAG)}] = true;
+document.documentElement?.setAttribute(${JSON.stringify(ALL_BUNDLE_MARKER)}, 'true');`
+        : '';
 
     const downloadBase = `${config.downloadGithubRawUrl}/${path.basename(rootDir)}/${app.outfile}`;
     const version = versions[path.basename(rootDir)][app.id];
@@ -110,6 +116,7 @@ ${grantLines}
 // @updateURL    ${downloadBase}
 // @run-at       ${app.runAt}
 // ==/UserScript==
+${activationPrelude}
 `;
 
     await esbuild.build({
