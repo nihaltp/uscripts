@@ -3367,6 +3367,18 @@
 
   // AI_Queue/providers/chatgpt.js
   init_logging();
+
+  // AI_Queue/providers/activation.js
+  var ALL_BUNDLE_FLAG = '__AI_QUEUE_ALL_BUNDLE__';
+  var ALL_BUNDLE_MARKER = 'data-ai-queue-all';
+  function shouldBootstrapProvider() {
+    return (
+      globalThis[ALL_BUNDLE_FLAG] === true ||
+      !globalThis.document?.documentElement?.hasAttribute(ALL_BUNDLE_MARKER)
+    );
+  }
+
+  // AI_Queue/providers/chatgpt.js
   var STORAGE_KEY2 = 'pq-chatgpt-queue';
   var DOMAINS = ['chatgpt.com', 'chat.openai.com'];
   function normalizeCode(value) {
@@ -3406,6 +3418,8 @@
     includeFailedQueue: false,
     maxRetries: 0,
   });
-  bootstrapQueueApp(chatgptProvider);
+  if (shouldBootstrapProvider() && DOMAINS.includes(globalThis.location?.hostname.toLowerCase())) {
+    bootstrapQueueApp(chatgptProvider);
+  }
 })();
 //# sourceMappingURL=chatgpt.user.js.map

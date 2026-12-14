@@ -3354,6 +3354,16 @@
     );
   }
 
+  // AI_Queue/providers/activation.js
+  var ALL_BUNDLE_FLAG = '__AI_QUEUE_ALL_BUNDLE__';
+  var ALL_BUNDLE_MARKER = 'data-ai-queue-all';
+  function shouldBootstrapProvider() {
+    return (
+      globalThis[ALL_BUNDLE_FLAG] === true ||
+      !globalThis.document?.documentElement?.hasAttribute(ALL_BUNDLE_MARKER)
+    );
+  }
+
   // AI_Queue/providers/notebook.js
   var STORAGE_KEY2 = 'pq-notebook-queue';
   var DOMAINS = ['notebook.google.com', 'notebooklm.google.com'];
@@ -3383,6 +3393,8 @@
     maxRetries: 3,
     toolbarButtonClass: 'pq-toolbar',
   });
-  bootstrapQueueApp(notebookProvider);
+  if (shouldBootstrapProvider() && DOMAINS.includes(globalThis.location?.hostname.toLowerCase())) {
+    bootstrapQueueApp(notebookProvider);
+  }
 })();
 //# sourceMappingURL=notebook.user.js.map
