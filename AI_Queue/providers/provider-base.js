@@ -8,8 +8,9 @@ import { setupPanelControls } from '../core/panel-controls.js';
 import { setupPanelDrag } from '../core/drag.js';
 import { setStatus } from '../core/queue.js';
 import { sendPrompt } from '../core/keyboard.js';
-import { waitForIdle } from '../core/generation.js';
-import { error, formatError, log } from '../core/logging.js';
+import { waitForPromptProcessing } from '../core/generation.js';
+import { responseActivity } from '../core/response-tracking.js';
+import { error, formatError } from '../core/logging.js';
 import { openChatManagerWindow, refreshChatManager } from '../core/chat-manager.js';
 import { installSelectionPromptMenu } from '../core/selection-menu.js';
 import { getSettings } from '../core/settings.js';
@@ -37,6 +38,16 @@ export function createProvider(config) {
     toolbarButtonClass = null,
     maxRetries = 0,
   } = config;
+  let loadedScope = getCurrentScope();
+  let processingController = null;
+
+  function stopProcessing() {
+    processingController?.abort();
+    processingController = null;
+    queueState.running = false;
+    queueState.awaitingChatScopeSync = false;
+    renderQueue();
+  }
 
   function createPanel() {
     return createBasePanel(panelTitle, includeFailedQueue);
@@ -51,6 +62,8 @@ export function createProvider(config) {
     const failedTitle = panel.querySelector('#pq-failed-title');
 
     if (!list) return;
+    const startButton = panel.querySelector('#pq-start');
+    if (startButton) startButton.textContent = queueState.running ? 'Stop Queue' : 'Start Queue';
 
     while (list.firstChild) {
       list.removeChild(list.firstChild);
@@ -100,30 +113,7 @@ export function createProvider(config) {
         });
       });
 
-      sendBtn.addEventListener('click', async () => {
-        if (queueState.running || sendBtn.disabled) return;
-
-        const index = queueState.queue.findIndex(
-          (queuedItem) => queuedItem.id === item.id
-        );
-        if (index === -1) return;
-
-        queueState.queue.splice(index, 1);
-        queueState.recentErrorIds.delete(item.id);
-        sendBtn.disabled = true;
-        saveQueueFn();
-        renderQueue();
-
-        try {
-          await waitForIdle();
-          await sendPrompt(item.prompt);
-        } catch (err) {
-          queueState.queue.splice(index, 0, item);
-          error('Failed to send queued prompt:', formatError(err));
-          saveQueueFn();
-          renderQueue();
-        }
-      });
+      sendBtn.addEventListener('click', () => processQueue(item.id));
 
       deleteBtn.addEventListener('click', () => {
         queueState.recentErrorIds.delete(item.id);
@@ -204,226 +194,165 @@ export function createProvider(config) {
     );
   }
 
-  function saveQueueFn() {
-    const scope = getCurrentScope();
+  function saveQueueFn(previousScope = null) {
     const queue = queueState.queue;
     const failedQueue = includeFailedQueue ? queueState.failedQueue : null;
-    saveQueueToStorage(queue, failedQueue, storageKey, scope);
+    saveQueueToStorage(queue, failedQueue, storageKey, loadedScope, previousScope);
     refreshChatManager(storageKey);
   }
 
-  function syncQueuedItemsToCurrentScope(scope) {
+  function syncQueuedItemsToCurrentScope(scope, previousScope = loadedScope) {
     if (!scope) return false;
 
     const queue = queueState.queue;
     const failedQueue = includeFailedQueue ? queueState.failedQueue : null;
-    const updated = applyScopeToQueuedItems(queue, failedQueue, scope);
-    if (!updated) return false;
-
-    saveQueueFn();
-    refreshChatManager(storageKey);
-    return true;
+    const updated = applyScopeToQueuedItems(queue, failedQueue, scope, previousScope);
+    loadedScope = scope;
+    saveQueueFn(previousScope);
+    renderQueue();
+    return updated;
   }
 
   function loadQueueFn() {
-    const scope = getCurrentScope();
+    loadedScope = getCurrentScope();
     const queue = queueState.queue;
     const failedQueue = includeFailedQueue ? queueState.failedQueue : null;
-    loadQueueFromStorage(queue, failedQueue, storageKey, scope);
+    loadQueueFromStorage(queue, failedQueue, storageKey, loadedScope);
   }
 
   function openChatManager() {
     openChatManagerWindow(storageKey, `${panelTitle} Prompt Manager`, document.querySelector('#pq-panel'));
   }
 
-  async function processQueue() {
+  async function processQueue(itemId = null) {
     const panel = queryPanel();
-    if (!panel) return;
+    if (!panel || processingController) return;
 
-    setStatus(panel, 'Running');
+    const controller = new AbortController();
+    const { signal } = controller;
+    processingController = controller;
+    queueState.running = true;
+    renderQueue();
 
-    while (queueState.queue.length > 0 && queueState.running) {
-      await waitForIdle();
-
-      const nextItem = queueState.queue[0];
-      if (nextItem && queueState.recentErrorIds.has(nextItem.id)) {
-        log('Loop detected: next prompt recently failed, stopping queue');
-        setStatus(panel, 'Loop detected, stopping queue');
-        queueState.running = false;
-        break;
-      }
-
-      const item = queueState.queue.shift();
-      if (!item || typeof item.prompt !== 'string') {
-        error('Skipping invalid queue item:', item);
-        continue;
-      }
-
-      const prompt = item.prompt;
-      const beforeScope = getCurrentScope();
-
-      queueState.awaitingChatScopeSync = !beforeScope;
-
-      updateToolbarButton(
-        document.querySelector('#pq-toolbar-button'),
-        queueState.queue,
-        queueState.running
-      );
-      renderQueue();
-
-      setStatus(panel, `Sending: ${prompt.slice(0, 40)}...`);
-
-      try {
-        await sendPrompt(prompt);
-        const afterScope = getCurrentScope();
-
-        if (!beforeScope && afterScope) {
-          syncQueuedItemsToCurrentScope(afterScope);
+    try {
+      while (queueState.running && queueState.queue.length > 0) {
+        const item = itemId
+          ? queueState.queue.find((candidate) => candidate.id === itemId)
+          : queueState.queue[0];
+        if (!item) break;
+        if (queueState.recentErrorIds.has(item.id)) {
+          setStatus(panel, 'Loop detected, stopping queue');
+          queueState.running = false;
+          break;
         }
 
-        if (afterScope) {
-          queueState.awaitingChatScopeSync = false;
-        }
-
-        item.attempts = 0;
+        const settings = getSettings();
+        let submitted = false;
+        let failure = null;
         queueState.currentRetryCount = 0;
 
-        await sleep(2000);
+        const onSubmitted = () => {
+          submitted = true;
+          const index = queueState.queue.findIndex((candidate) => candidate.id === item.id);
+          if (index !== -1) queueState.queue.splice(index, 1);
+          saveQueueFn();
+          renderQueue();
+          setStatus(panel, 'Waiting for response');
+        };
 
-        const settings = getSettings();
-        if (settings.autoRetryEnabled && hasErrorState(prompt)) {
-          if (settings.maxRetries <= 0) {
-            log('Max retries is 0, skipping retry logic');
-            return;
-          }
+        while (true) {
+          signal.throwIfAborted();
+          const beforeScope = loadedScope;
+          queueState.awaitingChatScopeSync = false;
+          setStatus(panel, queueState.currentRetryCount
+            ? `Retrying (${queueState.currentRetryCount}/${settings.maxRetries})`
+            : 'Waiting to send');
 
-          queueState.currentRetryCount = 0;
-
-          while (queueState.currentRetryCount < settings.maxRetries && queueState.running) {
-            queueState.currentRetryCount++;
-            setStatus(panel, `Retrying (${queueState.currentRetryCount}/${settings.maxRetries}): ${prompt.slice(0, 40)}...`);
-
-            const retryButton = findRetryButton(prompt);
-            if (retryButton) {
-              safeClick(retryButton);
-              await sleep(300);
-              await waitForIdle();
-              await sleep(2000);
-
-              if (!hasErrorState(prompt)) {
-                log('Retry successful');
-                item.attempts = 0;
-                queueState.currentRetryCount = 0;
-                queueState.recentErrorIds.delete(item.id);
-                break;
+          try {
+            if (submitted) {
+              const baseline = responseActivity.started;
+              const retryButton = findRetryButton(item.prompt);
+              if (!retryButton || !safeClick(retryButton)) {
+                throw new Error('Retry button not available');
               }
+              if (settings.waitForResponse) await waitForPromptProcessing({ signal, baseline });
             } else {
-              error('Retry button not found');
-              break;
+              await sendPrompt(item.prompt, {
+                signal,
+                waitForResponse: settings.waitForResponse,
+                onSubmitted,
+                onSubmitting: () => {
+                  queueState.awaitingChatScopeSync = !beforeScope || !!beforeScope.pageId;
+                },
+              });
             }
-          }
+            signal.throwIfAborted();
 
-          if (hasErrorState(prompt) && queueState.currentRetryCount >= settings.maxRetries) {
-            log('Retry limit reached, applying action:', settings.retryLimitAction);
-            queueState.recentErrorIds.add(item.id);
-            if (queueState.recentErrorIds.size > 5) {
-              const firstId = queueState.recentErrorIds.values().next().value;
-              queueState.recentErrorIds.delete(firstId);
+            const afterScope = getCurrentScope();
+            if ((!beforeScope || beforeScope.pageId) && afterScope && !afterScope.pageId) {
+              syncQueuedItemsToCurrentScope(afterScope, beforeScope);
             }
+            queueState.awaitingChatScopeSync = false;
 
-            if (settings.retryLimitAction === 'stop') {
-              setStatus(panel, 'Retry limit reached, stopping queue');
-              queueState.running = false;
-              if (includeFailedQueue) {
-                queueState.failedQueue.push(item);
-              }
-            } else if (settings.retryLimitAction === 'continue') {
-              setStatus(panel, 'Retry limit reached, continuing with next');
-              queueState.queue.push(item);
-            }
-          }
-        }
-      } catch (err) {
-        queueState.awaitingChatScopeSync = false;
-        error('Failed to send prompt:', formatError(err));
-
-        const settings = getSettings();
-        if (settings.autoRetryEnabled && settings.maxRetries > 0) {
-          queueState.currentRetryCount = 0;
-
-          while (queueState.currentRetryCount < settings.maxRetries && queueState.running) {
-            queueState.currentRetryCount++;
-            setStatus(panel, `Retrying (${queueState.currentRetryCount}/${settings.maxRetries}): ${prompt.slice(0, 40)}...`);
-
-            try {
-              await sendPrompt(prompt);
-              const afterScope = getCurrentScope();
-
-              if (!beforeScope && afterScope) {
-                syncQueuedItemsToCurrentScope(afterScope);
-              }
-
-              if (afterScope) {
-                queueState.awaitingChatScopeSync = false;
-              }
-
-              item.attempts = 0;
-              queueState.currentRetryCount = 0;
+            await sleep(2000);
+            signal.throwIfAborted();
+            if (!settings.autoRetryEnabled || !hasErrorState(item.prompt)) {
+              failure = null;
               queueState.recentErrorIds.delete(item.id);
-              log('Retry successful after send error');
               break;
-            } catch (retryErr) {
-              error('Retry attempt failed:', formatError(retryErr));
-              await sleep(1000);
             }
+            failure = new Error('AI response failed');
+          } catch (err) {
+            if (signal.aborted) return;
+            failure = err;
+            error('Failed to process queued prompt:', formatError(err));
+            if (err.name === 'ResponseTrackingError') break;
           }
 
-          if (queueState.currentRetryCount >= settings.maxRetries) {
-            log('Retry limit reached after send errors, applying action:', settings.retryLimitAction);
+          const retryLimit = settings.autoRetryEnabled ? settings.maxRetries : maxRetries;
+          if (queueState.currentRetryCount >= retryLimit) break;
+          queueState.currentRetryCount++;
+        }
+
+        signal.throwIfAborted();
+        if (failure) {
+          const trackingFailed = failure.name === 'ResponseTrackingError';
+          if (submitted && !trackingFailed) {
             queueState.recentErrorIds.add(item.id);
             if (queueState.recentErrorIds.size > 5) {
-              const firstId = queueState.recentErrorIds.values().next().value;
-              queueState.recentErrorIds.delete(firstId);
-            }
-
-            if (settings.retryLimitAction === 'stop') {
-              setStatus(panel, 'Retry limit reached, stopping queue');
-              queueState.running = false;
-              if (includeFailedQueue) {
-                queueState.failedQueue.push(item);
-              }
-            } else if (settings.retryLimitAction === 'continue') {
-              setStatus(panel, 'Retry limit reached, continuing with next');
-              queueState.queue.push(item);
+              queueState.recentErrorIds.delete(queueState.recentErrorIds.values().next().value);
             }
           }
-        } else if (maxRetries > 0) {
-          item.status = 'failed';
-          item.attempts = (item.attempts || 0) + 1;
-
-          if (item.attempts < maxRetries) {
-            item.status = 'queued';
+          item.attempts = queueState.currentRetryCount;
+          if (submitted && !trackingFailed && settings.retryLimitAction === 'continue') {
             queueState.queue.push(item);
-          } else if (includeFailedQueue) {
-            queueState.failedQueue.push(item);
+          } else {
+            // Unsent prompts stay in their original queue, including on timeout.
+            if (submitted && includeFailedQueue && !trackingFailed) {
+              item.status = 'failed';
+              queueState.failedQueue.push(item);
+            }
+            queueState.running = false;
+            setStatus(panel, trackingFailed
+              ? 'Cannot confirm response completion; queue paused'
+              : 'Send failed; queue stopped');
           }
         }
+        saveQueueFn();
+        renderQueue();
+        if (itemId) break;
       }
 
-      if (beforeScope) {
+      if (queueState.running) setStatus(panel, 'Finished');
+    } finally {
+      if (processingController === controller) {
+        processingController = null;
+        queueState.running = false;
         queueState.awaitingChatScopeSync = false;
+        if (signal.aborted) setStatus(panel, 'Stopped');
+        renderQueue();
       }
-
-      saveQueueFn();
     }
-
-    setStatus(panel, queueState.running ? 'Finished' : 'Stopped');
-    queueState.running = false;
-    updateToolbarButton(
-      document.querySelector('#pq-toolbar-button'),
-      queueState.queue,
-      queueState.running
-    );
   }
 
   function ensureToolbarButton() {
@@ -475,7 +404,7 @@ export function createProvider(config) {
     includeFailedQueue,
     getCurrentScope,
     createItem(text) {
-      const scope = getCurrentScope();
+      const scope = loadedScope;
       const baseItem = {
         id: crypto.randomUUID(),
         prompt: text,
@@ -494,6 +423,9 @@ export function createProvider(config) {
         if (scope.groupId) {
           baseItem.groupId = scope.groupId;
         }
+        if (scope.pageId) {
+          baseItem.pageId = scope.pageId;
+        }
       }
 
       return baseItem;
@@ -503,6 +435,8 @@ export function createProvider(config) {
     saveQueue: saveQueueFn,
     loadQueue: loadQueueFn,
     processQueue,
+    stopProcessing,
+    syncQueuedItemsToCurrentScope,
     setupPanelControls,
     setupPanelDrag,
     ensureToolbarButton,

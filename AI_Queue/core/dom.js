@@ -1,34 +1,74 @@
 import { error, log } from './logging.js';
 import { isActionButtonElement, isAttached, isVisible } from './utils.js';
 
+export function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    throw signal.reason?.name === 'AbortError'
+      ? signal.reason
+      : new DOMException('The operation was aborted.', 'AbortError');
+  }
+}
+
 export function waitForCondition(
   predicate,
-  { timeoutMs = 10000, intervalMs = 100, description = 'condition' } = {}
+  { signal, timeoutMs = 10000, intervalMs = 100, description = 'condition' } = {}
 ) {
-  const startedAt = Date.now();
-
   return new Promise((resolve, reject) => {
-    const check = async () => {
+    let settled = false;
+    let pollTimer = null;
+    let timeoutTimer = null;
+
+    const finish = (settle, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(pollTimer);
+      clearTimeout(timeoutTimer);
+      signal?.removeEventListener('abort', onAbort);
+      settle(result);
+    };
+
+    const onAbort = () => {
       try {
-        const result = await Promise.resolve(predicate());
+        throwIfAborted(signal);
+      } catch (err) {
+        finish(reject, err);
+      }
+    };
+
+    const check = async () => {
+      if (settled) return;
+      try {
+        const result = await predicate();
+        if (settled) return;
         if (result) {
-          resolve(result);
+          finish(resolve, result);
           return;
         }
       } catch (err) {
+        if (settled) return;
+        if (err?.name === 'AbortError') {
+          finish(reject, err);
+          return;
+        }
         error('waitForCondition check error:', err);
       }
 
-      const elapsed = Date.now() - startedAt;
-      if (elapsed > timeoutMs) {
-        error(`Timeout waiting for ${description} (${elapsed}ms)`);
-        reject(new Error(`Timeout waiting for ${description} (${elapsed}ms`));
-        return;
-      }
-
-      setTimeout(check, intervalMs);
+      pollTimer = setTimeout(check, intervalMs);
     };
 
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+
+    if (timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        const message = `Timeout waiting for ${description} (${timeoutMs}ms)`;
+        error(message);
+        finish(reject, new DOMException(message, 'TimeoutError'));
+      }, timeoutMs);
+    }
     check();
   });
 }
@@ -37,10 +77,14 @@ export function waitForElement(getter, options = {}) {
   return waitForCondition(() => getter(), options);
 }
 
-export function safeClick(element) {
+export function safeClick(element, { signal, onSubmitting } = {}) {
+  throwIfAborted(signal);
   if (!isAttached(element) || !isVisible(element)) return false;
 
   element.focus?.({ preventScroll: true });
+  throwIfAborted(signal);
+  onSubmitting?.();
+  throwIfAborted(signal);
 
   if (typeof element.click === 'function') {
     element.click();
@@ -50,9 +94,11 @@ export function safeClick(element) {
   element.dispatchEvent(
     new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window })
   );
+  throwIfAborted(signal);
   element.dispatchEvent(
     new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window })
   );
+  throwIfAborted(signal);
   element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
   return true;
 }
@@ -124,13 +170,13 @@ export function getComposerHost(editor = getComposerEditor()) {
   if (!editor) return null;
 
   const host =
-    editor.closest(
+    editor.parentElement?.closest(
       'form, [role="form"], [aria-label*="prompt" i], [aria-label*="composer" i], [aria-label*="message" i], [data-testid*="prompt" i], [data-testid*="composer" i]'
     ) ||
     editor.parentElement ||
     null;
 
-  if (!host || host === editor || editor.contains(host) || host.contains?.(editor)) return null;
+  if (!host || host === editor || !host.contains(editor)) return null;
   if (
     host.isContentEditable ||
     host.matches?.(
@@ -193,6 +239,23 @@ export function getSendButton({ includeDisabled = false } = {}) {
   return button;
 }
 
+function getGenerationRoots() {
+  const roots = [...document.querySelectorAll('main, [role="main"]')];
+  if (roots.length === 0) return [document.body];
+  const composer = getComposerHost();
+  if (composer && !roots.some((root) => root.contains(composer))) roots.push(composer);
+  return roots;
+}
+
+function isGenerationIndicatorVisible(element) {
+  if (!isAttached(element) || !(element instanceof HTMLElement)) return false;
+  if (element.closest('#pq-panel, .pq-toolbar, nav, aside, [role="navigation"]')) return false;
+  const style = window.getComputedStyle(element);
+  if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+  // An answer may still be streaming while the user is scrolled away from it.
+  return element.getClientRects().length > 0;
+}
+
 export function findStopButton() {
   const selectors = [
     'button[data-testid="stop-button"]',
@@ -203,11 +266,14 @@ export function findStopButton() {
     '[role="button"][title*="Stop" i]',
   ];
 
+  const roots = getGenerationRoots();
   for (const selector of selectors) {
-    const button = [...document.querySelectorAll(selector)].find(isActionButtonVisible) || null;
-    if (button) {
-      log('stop button found', button);
-      return button;
+    for (const root of roots) {
+      const button = [...root.querySelectorAll(selector)].find(isGenerationIndicatorVisible) || null;
+      if (button) {
+        log('stop button found', button);
+        return button;
+      }
     }
   }
 
@@ -215,9 +281,14 @@ export function findStopButton() {
 }
 
 export function hasBusyIndicators() {
-  return [
-    ...document.querySelectorAll('[aria-busy="true"], [data-loading="true"], [role="progressbar"]'),
-  ].some(isActionButtonVisible);
+  const selectors =
+    '[data-is-streaming="true"], [data-is-generating="true"], .result-streaming, ' +
+    '[aria-busy="true"], [data-loading="true"], [role="progressbar"]';
+  return getGenerationRoots().some(
+    (root) =>
+      (root.matches(selectors) && isGenerationIndicatorVisible(root)) ||
+      [...root.querySelectorAll(selectors)].some(isGenerationIndicatorVisible)
+  );
 }
 
 export function findRetryButton(promptText = null) {
