@@ -9,6 +9,16 @@ This folder contains the source for the AI_Queue userscripts.
 - [`notebook.user.js`](https://raw.githubusercontent.com/nihaltp/uscripts/main/AI_Queue/dist/notebook.user.js) is the userscript for Gemini Notebook (formerly NotebookLM).
 - [`all.user.js`](https://raw.githubusercontent.com/nihaltp/uscripts/main/AI_Queue/dist/all.user.js) supports all three providers in one userscript.
 
+## Prompt previews
+
+Long queued prompts show a four-line preview with **Show more / Show less**.
+Expanded text scrolls within a bounded container, and short prompts need no
+extra control. Only the display is clipped: editing and sending still use the
+complete prompt. Expansion is retained when the queue is re-rendered.
+
+Controls remain reachable by keyboard and on touchscreens. Previews wrap long
+unbroken text to fit narrow panels.
+
 ## Layout
 
 - [`core/`](core/) contains shared queue, UI, storage, and browser interaction helpers.
