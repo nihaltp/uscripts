@@ -35,9 +35,17 @@ export const notebookProvider = createProvider({
   toolbarButtonClass: 'pq-toolbar',
 });
 
-if (
-  shouldBootstrapProvider() &&
-  DOMAINS.includes(globalThis.location?.hostname.toLowerCase())
-) {
-  bootstrapQueueApp(notebookProvider);
+const bootstrap = () => {
+  if (
+    shouldBootstrapProvider() &&
+    DOMAINS.includes(globalThis.location?.hostname.toLowerCase())
+  ) {
+    bootstrapQueueApp(notebookProvider);
+  }
+};
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootstrap, { once: true });
+} else {
+  bootstrap();
 }

@@ -3,6 +3,7 @@ import { log, error } from './logging.js';
 const STORAGE_KEY = 'pq-settings';
 
 const DEFAULT_SETTINGS = {
+  waitForResponse: true,
   autoRetryEnabled: true,
   maxRetries: 1,
   retryLimitAction: 'stop', // 'stop' or 'continue'
