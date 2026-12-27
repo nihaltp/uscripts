@@ -152,7 +152,7 @@
   var init_ui = __esm({
     'AI_Queue/styles/ui.css'() {
       ui_default =
-        '@keyframes pq-pulse {\n  0% {\n    transform: scale(1);\n    opacity: 1;\n  }\n\n  50% {\n    transform: scale(1.06);\n    opacity: 0.75;\n  }\n\n  100% {\n    transform: scale(1);\n    opacity: 1;\n  }\n}\n\n:root {\n  --pq-ui-bg: #202123;\n  --pq-ui-border: #444;\n  --pq-ui-text: white;\n  --pq-ui-btn-bg: #2a2a2a;\n  --pq-ui-btn-border: #555;\n  --pq-ui-input-bg: #222;\n  --pq-ui-accent: #7dd3fc;\n  --pq-ui-danger: #ff6b6b;\n}\n\n@media (prefers-color-scheme: light) {\n  :root {\n    --pq-ui-bg: #ffffff;\n    --pq-ui-border: #e5e7eb;\n    --pq-ui-text: #111827;\n    --pq-ui-btn-bg: #f3f4f6;\n    --pq-ui-btn-border: #d1d5db;\n    --pq-ui-input-bg: #f9fafb;\n    --pq-ui-accent: #0284c7;\n    --pq-ui-danger: #ef4444;\n  }\n}';
+        '@keyframes pq-pulse {\n  0% {\n    transform: scale(1);\n    opacity: 1;\n  }\n\n  50% {\n    transform: scale(1.06);\n    opacity: 0.75;\n  }\n\n  100% {\n    transform: scale(1);\n    opacity: 1;\n  }\n}\n\n:root {\n  --pq-ui-bg: #202123;\n  --pq-ui-border: #444;\n  --pq-ui-text: white;\n  --pq-ui-btn-bg: #2a2a2a;\n  --pq-ui-btn-border: #555;\n  --pq-ui-input-bg: #222;\n  --pq-ui-accent: #7dd3fc;\n  --pq-ui-danger: #ff6b6b;\n}\n\n@media (prefers-color-scheme: light) {\n  :root {\n    --pq-ui-bg: #ffffff;\n    --pq-ui-border: #e5e7eb;\n    --pq-ui-text: #111827;\n    --pq-ui-btn-bg: #f3f4f6;\n    --pq-ui-btn-border: #d1d5db;\n    --pq-ui-input-bg: #f9fafb;\n    --pq-ui-accent: #0284c7;\n    --pq-ui-danger: #ef4444;\n  }\n}\n\n.pq-queue-item .pq-queue-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: flex-start;\n  gap: 6px;\n  min-width: 0;\n}\n\n.pq-queue-item .pq-queue-prompt {\n  flex: 1 1 120px;\n  min-width: 0;\n  max-width: 100%;\n}\n\n.pq-queue-item .pq-queue-preview {\n  display: -webkit-box;\n  -webkit-box-orient: vertical;\n  -webkit-line-clamp: 4;\n  max-height: 5.6em;\n  overflow: hidden;\n  overflow-wrap: anywhere;\n  white-space: pre-wrap;\n  font-size: 14px;\n  line-height: 1.4;\n}\n\n.pq-queue-item .pq-queue-preview-expanded {\n  display: block;\n  -webkit-line-clamp: unset;\n  max-height: min(240px, 40vh);\n  overflow-x: hidden;\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  scrollbar-width: thin;\n  scrollbar-color: var(--pq-ui-btn-border) var(--pq-ui-btn-bg);\n}\n\n.pq-queue-item .pq-queue-preview-measuring {\n  display: block;\n  -webkit-line-clamp: unset;\n  max-height: none;\n}\n\n.pq-queue-item .pq-queue-toggle {\n  display: block;\n  max-width: 100%;\n  margin-top: 4px;\n  padding: 2px 0;\n  border: 0;\n  background: transparent;\n  color: var(--pq-ui-accent);\n  font: inherit;\n  font-size: 12px;\n  line-height: 1.4;\n  text-align: left;\n  cursor: pointer;\n}\n\n.pq-queue-item .pq-queue-toggle[hidden] {\n  display: none;\n}\n\n.pq-queue-item .pq-queue-toggle:hover {\n  text-decoration: underline;\n  text-underline-offset: 3px;\n}\n\n.pq-queue-item:focus-visible,\n.pq-queue-item :focus-visible {\n  outline: 2px solid var(--pq-ui-accent);\n  outline-offset: 2px;\n}\n\n.pq-queue-item .pq-queue-actions {\n  display: flex;\n  flex: 0 1 auto;\n  flex-wrap: wrap;\n  max-width: 100%;\n  align-items: flex-start;\n  gap: 6px;\n}\n\n.pq-queue-item .pq-queue-actions > button {\n  flex-shrink: 0;\n}\n\n.pq-queue-item:focus-within .pq-queue-actions > button {\n  display: inline-block !important;\n}\n\n@media (hover: none) {\n  .pq-queue-item .pq-queue-actions > button {\n    display: inline-block !important;\n  }\n}';
     },
   });
 
@@ -1270,8 +1270,45 @@
 
   // AI_Queue/core/queue-ui.js
   init_state();
+  var expandedPromptIds = /* @__PURE__ */ new Set();
+  var maxRememberedExpansions = 200;
+  var previewMeasurementPending = false;
+  var previewListenersAttached = false;
+  var previewId = 0;
+  function schedulePreviewMeasurement() {
+    if (previewMeasurementPending) return;
+    previewMeasurementPending = true;
+    requestAnimationFrame(() => {
+      previewMeasurementPending = false;
+      document.querySelectorAll('.pq-queue-prompt').forEach((prompt) => {
+        const text = prompt.querySelector('.pq-queue-preview');
+        const toggle = prompt.querySelector('.pq-queue-toggle');
+        if (!text.clientWidth) return;
+        const lineHeight = parseFloat(getComputedStyle(text).lineHeight);
+        text.classList.add('pq-queue-preview-measuring');
+        const overflowing = text.scrollHeight > lineHeight * 4 + 1;
+        text.classList.remove('pq-queue-preview-measuring');
+        toggle.hidden = !overflowing;
+        const expanded = overflowing && expandedPromptIds.has(prompt.dataset.itemId);
+        text.classList.toggle('pq-queue-preview-expanded', expanded);
+        text.tabIndex = expanded ? 0 : -1;
+        toggle.setAttribute('aria-expanded', String(expanded));
+        toggle.textContent = expanded ? 'Show less' : 'Show more';
+      });
+    });
+  }
+  function attachPreviewListeners() {
+    if (previewListenersAttached) return;
+    previewListenersAttached = true;
+    document.addEventListener('click', schedulePreviewMeasurement, true);
+    document.addEventListener('keyup', schedulePreviewMeasurement, true);
+    document.addEventListener('pointerup', schedulePreviewMeasurement, true);
+    window.addEventListener('resize', schedulePreviewMeasurement);
+  }
   function createQueueItemElement(item, { renderQueue, saveQueue: saveQueue2 }) {
     const li = document.createElement('li');
+    li.className = 'pq-queue-item';
+    li.tabIndex = 0;
     li.style.marginBottom = '10px';
     li.draggable = false;
     li.style.border = '1px solid var(--pq-ui-btn-border)';
@@ -1279,15 +1316,40 @@
     li.style.padding = '8px';
     li.style.background = 'var(--pq-ui-btn-bg)';
     const row = document.createElement('div');
-    row.style.display = 'flex';
-    row.style.gap = '6px';
-    row.style.alignItems = 'flex-start';
+    row.className = 'pq-queue-row';
+    const prompt = document.createElement('div');
+    prompt.className = 'pq-queue-prompt';
+    prompt.dataset.itemId = String(item.id);
     const text = document.createElement('div');
+    text.className = 'pq-queue-preview';
+    text.id = `pq-queue-preview-${++previewId}`;
     text.textContent = item.prompt;
-    text.style.flex = '1';
-    text.style.wordBreak = 'break-word';
-    text.style.whiteSpace = 'pre-wrap';
-    text.style.fontSize = '14px';
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'pq-queue-toggle';
+    toggle.textContent = 'Show more';
+    toggle.hidden = true;
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-controls', text.id);
+    toggle.addEventListener('click', () => {
+      const id = String(item.id);
+      const expanded = toggle.getAttribute('aria-expanded') !== 'true';
+      if (expanded) {
+        expandedPromptIds.delete(id);
+        expandedPromptIds.add(id);
+        if (expandedPromptIds.size > maxRememberedExpansions) {
+          expandedPromptIds.delete(expandedPromptIds.values().next().value);
+        }
+      } else {
+        expandedPromptIds.delete(id);
+        text.scrollTop = 0;
+      }
+      text.classList.toggle('pq-queue-preview-expanded', expanded);
+      text.tabIndex = expanded ? 0 : -1;
+      toggle.setAttribute('aria-expanded', String(expanded));
+      toggle.textContent = expanded ? 'Show less' : 'Show more';
+    });
+    prompt.append(text, toggle);
     const iconBtnStyle = {
       cursor: 'pointer',
       display: 'none',
@@ -1309,10 +1371,10 @@
     deleteBtn.textContent = '\u2715';
     deleteBtn.title = 'Delete';
     Object.assign(deleteBtn.style, iconBtnStyle, { color: 'var(--pq-ui-danger)' });
-    row.appendChild(text);
-    row.appendChild(editBtn);
-    row.appendChild(sendBtn);
-    row.appendChild(deleteBtn);
+    const actions = document.createElement('div');
+    actions.className = 'pq-queue-actions';
+    actions.append(editBtn, sendBtn, deleteBtn);
+    row.append(prompt, actions);
     const dragHandle = document.createElement('span');
     dragHandle.textContent = '\u2630';
     dragHandle.title = 'Drag to reorder';
@@ -1335,19 +1397,25 @@
       queueState.draggedId = null;
       li.style.opacity = '';
     });
-    row.appendChild(dragHandle);
+    actions.appendChild(dragHandle);
     li.appendChild(row);
+    attachPreviewListeners();
+    schedulePreviewMeasurement();
+    li.addEventListener('focusin', schedulePreviewMeasurement);
+    li.addEventListener('focusout', schedulePreviewMeasurement);
     li.addEventListener('mouseenter', () => {
       editBtn.style.display = 'inline-block';
       sendBtn.style.display = 'inline-block';
       deleteBtn.style.display = 'inline-block';
       dragHandle.style.display = 'inline-block';
+      schedulePreviewMeasurement();
     });
     li.addEventListener('mouseleave', () => {
       if (queueState.editingId === item.id) return;
       editBtn.style.display = 'none';
       sendBtn.style.display = 'none';
       deleteBtn.style.display = 'none';
+      schedulePreviewMeasurement();
       if (queueState.draggedId === item.id) return;
       dragHandle.style.display = 'none';
     });
