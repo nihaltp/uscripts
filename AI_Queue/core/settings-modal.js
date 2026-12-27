@@ -1,237 +1,153 @@
 import { loadSettings, saveSettings } from './settings.js';
-import { log } from './logging.js';
+import settingsStyles from '../styles/settings.css';
 
 export function showSettingsModal() {
-  const overlay = document.createElement('div');
-  Object.assign(overlay.style, {
-    position: 'fixed',
-    top: '0',
-    left: '0',
-    width: '100vw',
-    height: '100vh',
-    background: 'rgba(0, 0, 0, 0.5)',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    zIndex: '10002'
-  });
+  const existing = document.querySelector('#pq-settings-dialog');
+  if (existing) {
+    existing.focus();
+    return;
+  }
 
-  const modal = document.createElement('div');
-  Object.assign(modal.style, {
-    background: 'var(--pq-ui-bg)',
-    color: 'var(--pq-ui-text)',
-    padding: '20px',
-    borderRadius: '8px',
-    border: '1px solid var(--pq-ui-border)',
-    boxShadow: '0 4px 12px rgba(0,0,0,0.15)',
-    maxWidth: '400px',
-    width: '90%',
-    fontFamily: 'sans-serif'
-  });
+  if (!document.querySelector('#pq-settings-styles')) {
+    const style = document.createElement('style');
+    style.id = 'pq-settings-styles';
+    style.textContent = settingsStyles;
+    document.head.appendChild(style);
+  }
 
   const settings = loadSettings();
+  const opener = document.activeElement;
+  const dialog = document.createElement('dialog');
+  dialog.id = 'pq-settings-dialog';
+  dialog.setAttribute('aria-labelledby', 'pq-settings-title');
+  dialog.setAttribute('aria-describedby', 'pq-settings-description');
+  dialog.innerHTML = `
+    <header class="pq-settings-header">
+      <h2 id="pq-settings-title">Queue settings</h2>
+      <p id="pq-settings-description">Applies to all conversations on this site.</p>
+    </header>
+    <form class="pq-settings-body">
+      <label class="pq-settings-switch-row">
+        <span class="pq-settings-copy">
+          <span class="pq-settings-label" id="pq-setting-wait-label">Wait for AI responses</span>
+          <span class="pq-settings-hint" id="pq-setting-wait-description">Send the next prompt only after the current response finishes.</span>
+        </span>
+        <span class="pq-settings-switch-control">
+          <span class="pq-settings-switch">
+            <input id="pq-setting-wait-for-response" type="checkbox" role="switch"
+              aria-labelledby="pq-setting-wait-label"
+              aria-describedby="pq-setting-wait-description pq-setting-wait-warning">
+            <span class="pq-settings-track" aria-hidden="true"></span>
+          </span>
+          <span class="pq-settings-switch-state" aria-hidden="true"></span>
+        </span>
+      </label>
+      <p id="pq-setting-wait-warning" class="pq-settings-notice" hidden>Sends will be attempted immediately. The client may still block them while a response is running.</p>
+      <label class="pq-settings-switch-row pq-settings-retry-row">
+        <span class="pq-settings-copy">
+          <span class="pq-settings-label" id="pq-setting-retry-label">Retry failed prompts</span>
+          <span class="pq-settings-hint" id="pq-setting-retry-description">Try again automatically when a prompt or response fails.</span>
+        </span>
+        <span class="pq-settings-switch-control">
+          <span class="pq-settings-switch">
+            <input id="pq-setting-auto-retry" type="checkbox" role="switch"
+              aria-labelledby="pq-setting-retry-label" aria-describedby="pq-setting-retry-description">
+            <span class="pq-settings-track" aria-hidden="true"></span>
+          </span>
+          <span class="pq-settings-switch-state" aria-hidden="true"></span>
+        </span>
+      </label>
+      <fieldset class="pq-settings-retry-options">
+        <legend class="pq-settings-sr-only">Retry options</legend>
+        <div class="pq-settings-number-row">
+          <label class="pq-settings-copy" for="pq-setting-max-retries">
+            <span class="pq-settings-label" id="pq-setting-attempts-label">Retry attempts</span>
+            <span class="pq-settings-hint" id="pq-setting-attempts-description">Per prompt, from 0 to 10. Set 0 for no retries.</span>
+          </label>
+          <input id="pq-setting-max-retries" type="number" min="0" max="10" step="1"
+            inputmode="numeric" aria-labelledby="pq-setting-attempts-label"
+            aria-describedby="pq-setting-attempts-description">
+        </div>
+        <label class="pq-settings-label" for="pq-setting-retry-action">If retries still fail</label>
+        <select id="pq-setting-retry-action" aria-describedby="pq-setting-action-description">
+          <option value="stop">Stop the queue</option>
+          <option value="continue">Send next prompt; requeue failed</option>
+        </select>
+        <p class="pq-settings-hint" id="pq-setting-action-description"></p>
+      </fieldset>
+      <p class="pq-settings-hint pq-settings-retry-note" id="pq-setting-retry-note" role="status" hidden></p>
+    </form>
+    <footer class="pq-settings-footer">
+      <span class="pq-settings-hint">Changes save automatically.</span>
+      <button id="pq-settings-close" type="button">Done</button>
+    </footer>
+  `;
 
-  const title = document.createElement('h3');
-  title.textContent = 'Queue Settings';
-  Object.assign(title.style, { marginTop: '0', marginBottom: '15px' });
+  const form = dialog.querySelector('form');
+  const waitInput = dialog.querySelector('#pq-setting-wait-for-response');
+  const retryInput = dialog.querySelector('#pq-setting-auto-retry');
+  const attemptsInput = dialog.querySelector('#pq-setting-max-retries');
+  const actionInput = dialog.querySelector('#pq-setting-retry-action');
+  const retryOptions = dialog.querySelector('fieldset');
+  const retryNote = dialog.querySelector('#pq-setting-retry-note');
 
-  const autoRetryDiv = document.createElement('div');
-  Object.assign(autoRetryDiv.style, { marginBottom: '15px' });
+  waitInput.checked = settings.waitForResponse;
+  retryInput.checked = settings.autoRetryEnabled;
+  attemptsInput.value = settings.maxRetries;
+  actionInput.value = settings.retryLimitAction;
 
-  const autoRetryLabel = document.createElement('label');
-  Object.assign(autoRetryLabel.style, {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '8px',
-    cursor: 'pointer',
-    fontSize: '14px'
-  });
-
-  const autoRetryCheckbox = document.createElement('input');
-  autoRetryCheckbox.type = 'checkbox';
-  autoRetryCheckbox.id = 'pq-setting-auto-retry';
-  autoRetryCheckbox.checked = settings.autoRetryEnabled;
-  Object.assign(autoRetryCheckbox.style, { cursor: 'pointer' });
-
-  const autoRetrySpan = document.createElement('span');
-  autoRetrySpan.textContent = 'Enable auto-retry on error';
-
-  autoRetryLabel.appendChild(autoRetryCheckbox);
-  autoRetryLabel.appendChild(autoRetrySpan);
-
-  const autoRetryDesc = document.createElement('p');
-  autoRetryDesc.textContent = 'Automatically click retry button when ChatGPT shows an error';
-  Object.assign(autoRetryDesc.style, {
-    fontSize: '12px',
-    opacity: '0.7',
-    marginTop: '4px',
-    marginBottom: '0'
-  });
-
-  autoRetryDiv.appendChild(autoRetryLabel);
-  autoRetryDiv.appendChild(autoRetryDesc);
-
-  const maxRetriesDiv = document.createElement('div');
-  Object.assign(maxRetriesDiv.style, { marginBottom: '15px' });
-
-  const maxRetriesLabel = document.createElement('label');
-  maxRetriesLabel.textContent = 'Max retry attempts:';
-  Object.assign(maxRetriesLabel.style, {
-    display: 'block',
-    fontSize: '14px',
-    marginBottom: '4px'
-  });
-
-  const maxRetriesInput = document.createElement('input');
-  maxRetriesInput.type = 'number';
-  maxRetriesInput.id = 'pq-setting-max-retries';
-  maxRetriesInput.value = settings.maxRetries;
-  maxRetriesInput.min = '0';
-  maxRetriesInput.max = '10';
-  Object.assign(maxRetriesInput.style, {
-    width: '100%',
-    padding: '6px',
-    border: '1px solid var(--pq-ui-border)',
-    borderRadius: '4px',
-    background: 'var(--pq-ui-input-bg)',
-    color: 'var(--pq-ui-text)',
-    fontSize: '14px'
-  });
-
-  const maxRetriesDesc = document.createElement('p');
-  maxRetriesDesc.textContent = 'How many times to retry before giving up (0 = disabled)';
-  Object.assign(maxRetriesDesc.style, {
-    fontSize: '12px',
-    opacity: '0.7',
-    marginTop: '4px',
-    marginBottom: '0'
-  });
-
-  maxRetriesDiv.appendChild(maxRetriesLabel);
-  maxRetriesDiv.appendChild(maxRetriesInput);
-  maxRetriesDiv.appendChild(maxRetriesDesc);
-
-  const retryActionDiv = document.createElement('div');
-  Object.assign(retryActionDiv.style, { marginBottom: '20px' });
-
-  const retryActionLabel = document.createElement('label');
-  retryActionLabel.textContent = 'When retry limit reached:';
-  Object.assign(retryActionLabel.style, {
-    display: 'block',
-    fontSize: '14px',
-    marginBottom: '8px'
-  });
-
-  const retryOptionsDiv = document.createElement('div');
-  Object.assign(retryOptionsDiv.style, {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '8px'
-  });
-
-  const stopLabel = document.createElement('label');
-  Object.assign(stopLabel.style, {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '8px',
-    cursor: 'pointer',
-    fontSize: '14px'
-  });
-
-  const stopRadio = document.createElement('input');
-  stopRadio.type = 'radio';
-  stopRadio.name = 'pq-setting-retry-action';
-  stopRadio.value = 'stop';
-  stopRadio.checked = settings.retryLimitAction === 'stop';
-  Object.assign(stopRadio.style, { cursor: 'pointer' });
-
-  const stopSpan = document.createElement('span');
-  stopSpan.textContent = 'Stop queue';
-
-  stopLabel.appendChild(stopRadio);
-  stopLabel.appendChild(stopSpan);
-
-  const continueLabel = document.createElement('label');
-  Object.assign(continueLabel.style, {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '8px',
-    cursor: 'pointer',
-    fontSize: '14px'
-  });
-
-  const continueRadio = document.createElement('input');
-  continueRadio.type = 'radio';
-  continueRadio.name = 'pq-setting-retry-action';
-  continueRadio.value = 'continue';
-  continueRadio.checked = settings.retryLimitAction === 'continue';
-  Object.assign(continueRadio.style, { cursor: 'pointer' });
-
-  const continueSpan = document.createElement('span');
-  continueSpan.textContent = 'Send next prompt, requeue failed';
-
-  continueLabel.appendChild(continueRadio);
-  continueLabel.appendChild(continueSpan);
-
-  retryOptionsDiv.appendChild(stopLabel);
-  retryOptionsDiv.appendChild(continueLabel);
-
-  const retryActionDesc = document.createElement('p');
-  retryActionDesc.textContent = 'What to do when max retries is exceeded';
-  Object.assign(retryActionDesc.style, {
-    fontSize: '12px',
-    opacity: '0.7',
-    marginTop: '4px',
-    marginBottom: '0'
-  });
-
-  retryActionDiv.appendChild(retryActionLabel);
-  retryActionDiv.appendChild(retryOptionsDiv);
-  retryActionDiv.appendChild(retryActionDesc);
-
-  const buttonDiv = document.createElement('div');
-  Object.assign(buttonDiv.style, { textAlign: 'right' });
-
-  const closeBtn = document.createElement('button');
-  closeBtn.id = 'pq-settings-close';
-  closeBtn.textContent = 'Save & Close';
-  Object.assign(closeBtn.style, {
-    padding: '6px 12px',
-    borderRadius: '4px',
-    border: '1px solid var(--pq-ui-btn-border)',
-    background: 'var(--pq-ui-btn-bg)',
-    color: 'var(--pq-ui-text)',
-    cursor: 'pointer'
-  });
-
-  buttonDiv.appendChild(closeBtn);
-
-  modal.appendChild(title);
-  modal.appendChild(autoRetryDiv);
-  modal.appendChild(maxRetriesDiv);
-  modal.appendChild(retryActionDiv);
-  modal.appendChild(buttonDiv);
-
-  overlay.appendChild(modal);
-  document.body.appendChild(overlay);
-
-  const retryActionRadios = overlay.querySelectorAll('input[name="pq-setting-retry-action"]');
-
-  const saveAndClose = () => {
-    const newSettings = {
-      autoRetryEnabled: autoRetryCheckbox.checked,
-      maxRetries: Math.max(0, Math.min(10, parseInt(maxRetriesInput.value, 10) || 0)),
-      retryLimitAction: Array.from(retryActionRadios).find(r => r.checked)?.value || 'stop',
-    };
-    saveSettings(newSettings);
-    document.body.removeChild(overlay);
+  const updateControls = () => {
+    for (const input of [waitInput, retryInput]) {
+      input.closest('.pq-settings-switch-control').querySelector('.pq-settings-switch-state')
+        .textContent = input.checked ? 'On' : 'Off';
+    }
+    dialog.querySelector('#pq-setting-wait-warning').hidden = waitInput.checked;
+    retryOptions.disabled = !retryInput.checked;
+    retryNote.hidden = retryInput.checked && Number(attemptsInput.value) > 0;
+    retryNote.textContent = retryInput.checked
+      ? 'No retries will run while retry attempts is set to 0.'
+      : 'Turn on retries to change these options.';
+    dialog.querySelector('#pq-setting-action-description').textContent = actionInput.value === 'continue'
+      ? 'Move the failed prompt to the end of the queue, then try the next one.'
+      : 'Stop sending prompts so you can review the error.';
   };
 
-  closeBtn.addEventListener('click', saveAndClose);
+  form.addEventListener('submit', (event) => event.preventDefault());
+  attemptsInput.addEventListener('input', () => {
+    if (attemptsInput.value === '' || !attemptsInput.validity.valid) return;
+    settings.maxRetries = attemptsInput.valueAsNumber;
+    saveSettings(settings);
+    updateControls();
+  });
+  form.addEventListener('change', () => {
+    const attempts = attemptsInput.valueAsNumber;
+    attemptsInput.value = Number.isFinite(attempts)
+      ? Math.max(0, Math.min(10, Math.trunc(attempts)))
+      : settings.maxRetries;
+    Object.assign(settings, {
+      waitForResponse: waitInput.checked,
+      autoRetryEnabled: retryInput.checked,
+      maxRetries: Number(attemptsInput.value),
+      retryLimitAction: actionInput.value,
+    });
+    saveSettings(settings);
+    updateControls();
+  });
+  updateControls();
 
-  overlay.addEventListener('click', (e) => {
-    if (e.target === overlay) {
-      saveAndClose();
+  dialog.querySelector('#pq-settings-close').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', (event) => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right ||
+        event.clientY < rect.top || event.clientY > rect.bottom) {
+      dialog.close();
     }
   });
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    if (opener?.isConnected) opener.focus({ preventScroll: true });
+  }, { once: true });
+  (document.documentElement || document.body).appendChild(dialog);
+  dialog.showModal();
 }

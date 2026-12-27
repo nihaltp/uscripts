@@ -6,7 +6,7 @@ import { toggleChatManager } from './chat-manager.js';
 
 const boundPanels = new WeakSet();
 
-export function setupPanelControls({ createItem, renderQueue, saveQueue, processQueue, openChatManager }) {
+export function setupPanelControls({ createItem, renderQueue, saveQueue, processQueue, stopProcessing, openChatManager }) {
   const panel = getPanel();
   if (!panel) return;
   if (boundPanels.has(panel)) return;
@@ -72,7 +72,7 @@ export function setupPanelControls({ createItem, renderQueue, saveQueue, process
   startBtn.addEventListener('click', async () => {
     if (queueState.running) {
       // act as Stop button
-      queueState.running = false;
+      stopProcessing?.();
       setStatus(panel, 'Stopped');
       updateStartStopButtons();
       updateToolbarButton(getToolbarButton(), queueState.queue, queueState.running);
@@ -88,7 +88,7 @@ export function setupPanelControls({ createItem, renderQueue, saveQueue, process
     } catch (err) {
       error('Queue processor error:', formatError(err));
     } finally {
-      queueState.running = false;
+      // The processor owns running state so an older canceled run cannot stop a new one.
       updateStartStopButtons();
       updateToolbarButton(getToolbarButton(), queueState.queue, queueState.running);
     }

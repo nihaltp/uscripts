@@ -2,9 +2,29 @@ import { createProvider } from './provider-base.js';
 import { bootstrapQueueApp } from '../core/bootstrap.js';
 import { error } from '../core/logging.js';
 import { shouldBootstrapProvider } from './activation.js';
+import { installResponseTracking } from '../core/response-tracking.js';
+
+// Install before the app starts requests, including manually submitted prompts.
+installResponseTracking();
 
 const STORAGE_KEY = 'pq-chatgpt-queue';
 const DOMAINS = ['chatgpt.com', 'chat.openai.com'];
+const draftPageIds = new Map();
+
+function getDraftPageId(pathname) {
+  if (!draftPageIds.has(pathname)) {
+    const key = `pq-chatgpt-draft:${pathname}`;
+    let id;
+    try {
+      id = sessionStorage.getItem(key) || crypto.randomUUID();
+      sessionStorage.setItem(key, id);
+    } catch {
+      id = crypto.randomUUID();
+    }
+    draftPageIds.set(pathname, `__draft__:${id}`);
+  }
+  return draftPageIds.get(pathname);
+}
 
 function normalizeCode(value) {
   if (typeof value !== 'string') return null;
@@ -34,7 +54,10 @@ export function getCurrentChatGPTScope(url = globalThis.location?.href || '') {
       };
     }
 
-    return null;
+    return {
+      pageId: getDraftPageId(parsedUrl.pathname),
+      ...(segments[0] === 'g' && segments[1] ? { groupId: segments[1] } : {}),
+    };
   } catch (err) {
     error('Failed to parse URL for chat code:', err.message);
     return null;
@@ -49,9 +72,17 @@ export const chatgptProvider = createProvider({
   maxRetries: 0,
 });
 
-if (
-  shouldBootstrapProvider() &&
-  DOMAINS.includes(globalThis.location?.hostname.toLowerCase())
-) {
-  bootstrapQueueApp(chatgptProvider);
+const bootstrap = () => {
+  if (
+    shouldBootstrapProvider() &&
+    DOMAINS.includes(globalThis.location?.hostname.toLowerCase())
+  ) {
+    bootstrapQueueApp(chatgptProvider);
+  }
+};
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootstrap, { once: true });
+} else {
+  bootstrap();
 }

@@ -1,7 +1,7 @@
 import { log } from './logging.js';
 import { queueState, resetQueueState } from './state.js';
 import { startDomObserver, startUrlWatcher } from './ui.js';
-import { applyScopeToQueuedItems } from './storage.js';
+import { getQueueScopeKey } from './storage.js';
 import { refreshChatManager } from './chat-manager.js';
 import { setupPanelResize } from './resize.js';
 
@@ -12,6 +12,7 @@ export function bootstrapQueueApp(provider) {
   const storageKey = provider.storageKey;
 
   const syncFromStorage = () => {
+    provider.stopProcessing?.();
     resetQueueState({ includeFailedQueue: !!provider.includeFailedQueue });
     provider.loadQueue?.();
     provider.renderQueue?.();
@@ -27,27 +28,21 @@ export function bootstrapQueueApp(provider) {
     const getScope = provider.getCurrentScope;
     const previousScope = typeof getScope === 'function' ? getScope(previousUrl) : null;
     const currentScope = typeof getScope === 'function' ? getScope(currentUrl) : null;
+    if (getQueueScopeKey(previousScope) === getQueueScopeKey(currentScope)) return;
 
-    if (queueState.running && queueState.awaitingChatScopeSync && !previousScope && currentScope) {
-      const updated = applyScopeToQueuedItems(queueState.queue, queueState.failedQueue, currentScope);
-
-      if (updated) {
-        provider.saveQueue?.();
-        provider.renderQueue?.();
-        provider.ensureToolbarButton?.();
-        if (storageKey) {
-          refreshChatManager(storageKey);
-        }
-      }
-
+    const isNewConversation = (!previousScope || previousScope.pageId) &&
+      currentScope && !currentScope.pageId;
+    if (queueState.running && queueState.awaitingChatScopeSync && isNewConversation) {
+      provider.syncQueuedItemsToCurrentScope?.(currentScope, previousScope);
       queueState.awaitingChatScopeSync = false;
-
       return;
     }
 
-    if (queueState.running) {
-      queueState.running = false;
-    }
+    provider.stopProcessing?.();
+    const input = document.querySelector('#pq-input');
+    const addButton = document.querySelector('#pq-add');
+    if (input) input.value = '';
+    if (addButton) addButton.textContent = 'Add To Queue';
 
     syncFromStorage();
   };
@@ -59,6 +54,7 @@ export function bootstrapQueueApp(provider) {
     renderQueue: provider.renderQueue,
     saveQueue: provider.saveQueue,
     processQueue: provider.processQueue,
+    stopProcessing: provider.stopProcessing,
     openChatManager: provider.openChatManager,
   });
   provider.setupPanelDrag?.();
@@ -70,6 +66,14 @@ export function bootstrapQueueApp(provider) {
     window.addEventListener('storage', (event) => {
       if (event.storageArea !== localStorage) return;
       if (event.key !== storageKey) return;
+      const scopeKey = getQueueScopeKey(provider.getCurrentScope?.());
+      try {
+        const oldBucket = JSON.parse(event.oldValue || '{}').chats?.[scopeKey];
+        const newBucket = JSON.parse(event.newValue || '{}').chats?.[scopeKey];
+        if (JSON.stringify(oldBucket) === JSON.stringify(newBucket)) return;
+      } catch {
+        // A malformed or legacy storage event needs a full reload.
+      }
       syncFromStorage();
     });
   }
@@ -82,6 +86,7 @@ export function bootstrapQueueApp(provider) {
         renderQueue: provider.renderQueue,
         saveQueue: provider.saveQueue,
         processQueue: provider.processQueue,
+        stopProcessing: provider.stopProcessing,
         openChatManager: provider.openChatManager,
       }),
     () => { provider.setupPanelDrag?.(); setupPanelResize(); },
@@ -96,6 +101,7 @@ export function bootstrapQueueApp(provider) {
         renderQueue: provider.renderQueue,
         saveQueue: provider.saveQueue,
         processQueue: provider.processQueue,
+        stopProcessing: provider.stopProcessing,
         openChatManager: provider.openChatManager,
       }),
     () => { provider.setupPanelDrag?.(); setupPanelResize(); },

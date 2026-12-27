@@ -4,10 +4,12 @@ import {
   getComposerEditor,
   getSendButton,
   safeClick,
+  throwIfAborted,
   waitForCondition,
   waitForElement,
 } from './dom.js';
-import { waitForPromptProcessing } from './generation.js';
+import { waitForIdle, waitForPromptProcessing } from './generation.js';
+import { responseActivity } from './response-tracking.js';
 
 function isScrollableElement(element) {
   if (!element || !(element instanceof HTMLElement)) return false;
@@ -209,7 +211,7 @@ export async function withPreservedViewport(action, targets = []) {
   }
 }
 
-export function dispatchEnterKey(target) {
+export function dispatchEnterKey(target, { signal, onSubmitting, onSubmitted } = {}) {
   const eventInit = {
     bubbles: true,
     cancelable: true,
@@ -220,16 +222,24 @@ export function dispatchEnterKey(target) {
   };
 
   for (const type of ['keydown', 'keypress', 'keyup']) {
+    throwIfAborted(signal);
+    if (type === 'keydown') {
+      onSubmitting?.();
+      throwIfAborted(signal);
+    }
     target.dispatchEvent(new KeyboardEvent(type, eventInit));
+    if (type === 'keydown') onSubmitted?.();
   }
 }
 
 // Set editor value
-export function setEditorValue(editor, prompt) {
+export function setEditorValue(editor, prompt, { signal } = {}) {
+  throwIfAborted(signal);
   if (!editor) throwError('Editor not found');
   if (!isAttached(editor)) throwError('Editor is detached');
 
   editor.focus?.({ preventScroll: true });
+  throwIfAborted(signal);
 
   if ('value' in editor) {
     const setter =
@@ -270,6 +280,7 @@ export function setEditorValue(editor, prompt) {
 
   if (editor.isContentEditable) {
     editor.focus?.({ preventScroll: true });
+    throwIfAborted(signal);
     const selection = window.getSelection();
 
     if (selection) {
@@ -278,11 +289,13 @@ export function setEditorValue(editor, prompt) {
       selection.removeAllRanges();
       selection.addRange(range);
       
+      throwIfAborted(signal);
       if (document.execCommand('insertText', false, prompt)) {
         editor.dispatchEvent(new Event('change', { bubbles: true }));
         return;
       }
       
+      throwIfAborted(signal);
       document.execCommand('delete', false);
     }
 
@@ -304,14 +317,18 @@ export function setEditorValue(editor, prompt) {
 
       Object.defineProperty(pasteEvent, 'clipboardData', { value: mockDataTransfer });
       
+      throwIfAborted(signal);
       const notCancelled = editor.dispatchEvent(pasteEvent);
       
       if (notCancelled) {
+        throwIfAborted(signal);
         // If Lexical didn't intercept it, fallback to naive insertion
         editor.textContent = prompt;
         editor.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: prompt }));
       }
     } catch (err) {
+      throwIfAborted(signal);
+      if (err?.name === 'AbortError') throw err;
       editor.textContent = prompt;
       editor.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: prompt }));
     }
@@ -324,47 +341,57 @@ export function setEditorValue(editor, prompt) {
 }
 
 // Send prompt
-export async function sendPrompt(prompt) {
+export async function sendPrompt(
+  prompt,
+  { signal, waitForResponse = true, onSubmitting, onSubmitted } = {}
+) {
+  throwIfAborted(signal);
+  if (waitForResponse) await waitForIdle({ signal });
+
   const editor = await waitForElement(() => getComposerEditor(), {
+    signal,
     timeoutMs: 15000,
     intervalMs: 200,
     description: 'Composer editor',
   });
+  throwIfAborted(signal);
 
   const scrollTargets = getScrollTargets(editor);
 
   return withPreservedViewport(async () => {
-    setEditorValue(editor, prompt);
+    throwIfAborted(signal);
+    setEditorValue(editor, prompt, { signal });
 
+    let sendButton = null;
     try {
-      await waitForCondition(
-        () => {
-          const btn = getSendButton();
-          return btn && !btn.disabled;
-        },
-        {
-          timeoutMs: 5000,
-          intervalMs: 100,
-          description: 'send button to enable',
-        }
-      );
-
-      const sendButton = getSendButton();
-      if (sendButton) {
-        safeClick(sendButton);
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        await waitForPromptProcessing();
-        return;
-      }
+      sendButton = await waitForCondition(() => getSendButton(), {
+        signal,
+        timeoutMs: 5000,
+        intervalMs: 100,
+        description: 'send button to enable',
+      });
     } catch (err) {
+      throwIfAborted(signal);
+      if (err?.name !== 'TimeoutError') throw err;
       error('send button unavailable, falling back to Enter', formatError(err));
     }
 
-    dispatchEnterKey(editor);
-    if (editor.form && typeof editor.form.requestSubmit === 'function') {
+    throwIfAborted(signal);
+    const baseline = responseActivity.started;
+    if (sendButton && safeClick(sendButton, { signal, onSubmitting })) {
+      onSubmitted?.();
+    } else if (editor.form && typeof editor.form.requestSubmit === 'function') {
+      throwIfAborted(signal);
+      onSubmitting?.();
+      throwIfAborted(signal);
       editor.form.requestSubmit();
+      onSubmitted?.();
+    } else {
+      // Acknowledge keydown before later events can observe cancellation.
+      dispatchEnterKey(editor, { signal, onSubmitting, onSubmitted });
     }
 
-    await waitForPromptProcessing();
+    if (waitForResponse) await waitForPromptProcessing({ signal, baseline });
+    throwIfAborted(signal);
   }, scrollTargets);
 }

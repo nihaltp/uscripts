@@ -14,48 +14,56 @@ function resolveScope(currentScope = null) {
   if (typeof currentScope === 'string') {
     return {
       chatId: toChatCode(currentScope),
-      groupId: null,
+      pageId: null,
     };
   }
 
   if (!currentScope || typeof currentScope !== 'object') {
     return {
       chatId: null,
-      groupId: null,
+      pageId: null,
     };
   }
 
   const chatId = toChatCode(currentScope.chatId || currentScope.chatCode || null);
   const groupId = toChatCode(currentScope.groupId || null);
+  const pageId = toChatCode(currentScope.pageId);
 
   return {
     chatId,
     groupId,
+    pageId,
   };
 }
 
-function resolveScopeKeys(currentScope = null) {
+export function getQueueScopeKey(currentScope = null) {
   const scope = resolveScope(currentScope);
-  const keys = [...new Set([scope.groupId, scope.chatId].filter(Boolean))];
-  return keys.length > 0 ? keys : [GLOBAL_CHAT_KEY];
+  return scope.chatId || scope.pageId || scope.groupId || GLOBAL_CHAT_KEY;
 }
 
 function hasItemScope(item) {
-  return !!(item?.chatId || item?.chatCode || item?.groupId);
+  return !!(item?.chatId || item?.chatCode || item?.pageId || item?.groupId);
 }
 
-export function applyScopeToQueuedItems(queue, failedQueue, currentScope = null) {
+export function applyScopeToQueuedItems(queue, failedQueue, currentScope = null, previousScope = null) {
   const scope = resolveScope(currentScope);
-  if (!scope.chatId && !scope.groupId) return false;
+  if (!scope.chatId && !scope.pageId && !scope.groupId) return false;
 
   let updated = false;
 
   const applyScope = (item) => {
-    if (!item || hasItemScope(item)) return;
+    if (!item) return;
+    const isDraftItem = previousScope?.pageId && item.pageId === previousScope.pageId;
+    if (hasItemScope(item) && !isDraftItem) return;
 
     if (scope.chatId) {
       item.chatId = scope.chatId;
       item.chatCode = scope.chatId;
+    }
+    if (scope.pageId) {
+      item.pageId = scope.pageId;
+    } else {
+      delete item.pageId;
     }
 
     if (scope.groupId) {
@@ -95,6 +103,7 @@ function sanitizeItem(item, defaultStatus = DEFAULT_ITEM_STATUS) {
 
   const chatId = toChatCode(item.chatId || item.chatCode || null);
   const groupId = toChatCode(item.groupId || null);
+  const pageId = toChatCode(item.pageId);
 
   const normalized = {
     id: typeof item.id === 'string' && item.id ? item.id : generateId(),
@@ -111,6 +120,9 @@ function sanitizeItem(item, defaultStatus = DEFAULT_ITEM_STATUS) {
 
   if (groupId) {
     normalized.groupId = groupId;
+  }
+  if (pageId) {
+    normalized.pageId = pageId;
   }
 
   return normalized;
@@ -142,11 +154,36 @@ function sanitizeChatBuckets(chats) {
   return normalized;
 }
 
+function migrateChatBuckets(buckets) {
+  const chats = emptyChats();
+  const seen = new Map();
+
+  // Prefer each conversation's own bucket over the old project-wide mirrors.
+  for (const canonical of [true, false]) {
+    for (const [key, bucket] of Object.entries(buckets)) {
+      for (const name of ['items', 'failedItems']) {
+        for (const item of bucket[name]) {
+          const target = item.chatId || item.pageId || item.chatCode || key;
+          if ((target === key) !== canonical) continue;
+          const identity = `${target}:${name}`;
+          if (!seen.has(identity)) seen.set(identity, new Set());
+          if (seen.get(identity).has(item.id)) continue;
+          seen.get(identity).add(item.id);
+          chats[target] ||= { items: [], failedItems: [] };
+          chats[target][name].push(item);
+        }
+      }
+    }
+  }
+
+  return chats;
+}
+
 function addLegacyItem(chats, item, defaultStatus, bucketName) {
   const normalizedItem = sanitizeItem(item, defaultStatus);
   if (!normalizedItem) return;
 
-  const chatKey = toChatKey(item?.chatCode);
+  const chatKey = toChatKey(normalizedItem.chatId || normalizedItem.pageId || normalizedItem.groupId);
   if (!chats[chatKey]) {
     chats[chatKey] = { items: [], failedItems: [] };
   }
@@ -154,18 +191,6 @@ function addLegacyItem(chats, item, defaultStatus, bucketName) {
   chats[chatKey][bucketName].push(normalizedItem);
 }
 
-function mergeUniqueItems(itemsA, itemsB) {
-  const merged = new Map();
-
-  [...(itemsA || []), ...(itemsB || [])].forEach((item) => {
-    if (!item || typeof item.id !== 'string') return;
-    if (!merged.has(item.id)) {
-      merged.set(item.id, { ...item });
-    }
-  });
-
-  return [...merged.values()];
-}
 
 function buildLegacyData(parsed) {
   const chats = emptyChats();
@@ -187,30 +212,32 @@ function buildLegacyData(parsed) {
 
 function normalizeData(parsed) {
   if (!parsed || typeof parsed !== 'object') {
-    return { chats: emptyChats() };
+    return { version: 2, chats: emptyChats() };
   }
 
   if (parsed.chats && typeof parsed.chats === 'object' && !Array.isArray(parsed.chats)) {
+    const buckets = sanitizeChatBuckets(parsed.chats);
     return {
-      chats: sanitizeChatBuckets(parsed.chats),
+      version: 2,
+      chats: parsed.version === 2 ? buckets : migrateChatBuckets(buckets),
     };
   }
 
-  return buildLegacyData(parsed);
+  return { version: 2, ...buildLegacyData(parsed) };
 }
 
 export function readScopedQueueData(storageKey = 'pq-queue-state') {
   try {
     const stored = localStorage.getItem(storageKey);
     if (!stored) {
-      return { chats: emptyChats() };
+      return { version: 2, chats: emptyChats() };
     }
 
     const parsed = JSON.parse(stored);
     return normalizeData(parsed);
   } catch (err) {
     error('Failed to read queue storage:', err);
-    return { chats: emptyChats() };
+    return { version: 2, chats: emptyChats() };
   }
 }
 
@@ -227,13 +254,14 @@ export function saveQueue(
   queue,
   failedQueue,
   storageKey = 'pq-queue-state',
-  currentScope = null
+  currentScope = null,
+  previousScope = null
 ) {
   try {
     const scope = resolveScope(currentScope);
-    const scopeKeys = resolveScopeKeys(currentScope);
+    const scopeKey = getQueueScopeKey(currentScope);
     const data = readScopedQueueData(storageKey);
-    const existingBuckets = scopeKeys.map((scopeKey) => data.chats[scopeKey] || { items: [], failedItems: [] });
+    const existingBucket = data.chats[scopeKey] || { items: [], failedItems: [] };
 
     const nextItems = sanitizeItems(queue || [], DEFAULT_ITEM_STATUS).map((item) => ({
       ...item,
@@ -244,6 +272,7 @@ export function saveQueue(
           }
         : {}),
       ...(scope.groupId ? { groupId: scope.groupId } : {}),
+      ...(scope.pageId ? { pageId: scope.pageId } : {}),
     }));
 
     const nextFailedItems = Array.isArray(failedQueue)
@@ -256,10 +285,9 @@ export function saveQueue(
               }
             : {}),
           ...(scope.groupId ? { groupId: scope.groupId } : {}),
+          ...(scope.pageId ? { pageId: scope.pageId } : {}),
         }))
-      : mergeUniqueItems(
-          ...existingBuckets.map((bucket) => sanitizeItems(bucket.failedItems, DEFAULT_FAILED_STATUS))
-        );
+      : sanitizeItems(existingBucket.failedItems, DEFAULT_FAILED_STATUS);
 
     const nextBucket = {
       items: nextItems,
@@ -267,20 +295,19 @@ export function saveQueue(
     };
 
     const nextChats = { ...data.chats };
-    scopeKeys.forEach((scopeKey) => {
-      nextChats[scopeKey] = {
-        items: nextItems.map((item) => ({ ...item })),
-        failedItems: nextFailedItems.map((item) => ({ ...item })),
-      };
-    });
+    if (previousScope?.pageId && scope.chatId) {
+      delete nextChats[getQueueScopeKey(previousScope)];
+    }
+    nextChats[scopeKey] = nextBucket;
 
     writeScopedQueueData(storageKey, {
+      version: 2,
       chats: nextChats,
     });
 
     log('queue saved to storage', {
       storageKey,
-      currentChatCode: scopeKeys,
+      currentChatCode: scopeKey,
       visibleItems: nextBucket.items.length,
     });
   } catch (err) {
@@ -295,25 +322,19 @@ export function loadQueue(
   currentScope = null
 ) {
   try {
-    const scopeKeys = resolveScopeKeys(currentScope);
+    const scopeKey = getQueueScopeKey(currentScope);
     const data = readScopedQueueData(storageKey);
-    const buckets = scopeKeys.map((scopeKey) => data.chats[scopeKey] || { items: [], failedItems: [] });
-
-    const visibleQueueItems = mergeUniqueItems(
-      ...buckets.map((bucket) => bucket.items)
-    );
+    const bucket = data.chats[scopeKey] || { items: [], failedItems: [] };
+    const visibleQueueItems = bucket.items;
     queue.push(...visibleQueueItems.map((item) => ({ ...item })));
 
     if (Array.isArray(failedQueue)) {
-      const visibleFailedItems = mergeUniqueItems(
-        ...buckets.map((bucket) => bucket.failedItems)
-      );
-      failedQueue.push(...visibleFailedItems.map((item) => ({ ...item })));
+      failedQueue.push(...bucket.failedItems.map((item) => ({ ...item })));
     }
 
     log('queue loaded from storage', {
       storageKey,
-      currentChatCode: scopeKeys,
+      currentChatCode: scopeKey,
       visibleItems: visibleQueueItems.length,
     });
   } catch (err) {

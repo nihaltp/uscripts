@@ -172,42 +172,84 @@
     isEditableCandidate: () => isEditableCandidate,
     safeClick: () => safeClick,
     scoreEditor: () => scoreEditor,
+    throwIfAborted: () => throwIfAborted,
     waitForCondition: () => waitForCondition,
     waitForElement: () => waitForElement,
   });
+  function throwIfAborted(signal) {
+    if (signal?.aborted) {
+      throw signal.reason?.name === 'AbortError'
+        ? signal.reason
+        : new DOMException('The operation was aborted.', 'AbortError');
+    }
+  }
   function waitForCondition(
     predicate,
-    { timeoutMs = 1e4, intervalMs = 100, description = 'condition' } = {}
+    { signal, timeoutMs = 1e4, intervalMs = 100, description = 'condition' } = {}
   ) {
-    const startedAt = Date.now();
     return new Promise((resolve, reject) => {
-      const check = async () => {
+      let settled = false;
+      let pollTimer = null;
+      let timeoutTimer = null;
+      const finish = (settle, result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(pollTimer);
+        clearTimeout(timeoutTimer);
+        signal?.removeEventListener('abort', onAbort);
+        settle(result);
+      };
+      const onAbort = () => {
         try {
-          const result = await Promise.resolve(predicate());
+          throwIfAborted(signal);
+        } catch (err) {
+          finish(reject, err);
+        }
+      };
+      const check = async () => {
+        if (settled) return;
+        try {
+          const result = await predicate();
+          if (settled) return;
           if (result) {
-            resolve(result);
+            finish(resolve, result);
             return;
           }
         } catch (err) {
+          if (settled) return;
+          if (err?.name === 'AbortError') {
+            finish(reject, err);
+            return;
+          }
           error('waitForCondition check error:', err);
         }
-        const elapsed = Date.now() - startedAt;
-        if (elapsed > timeoutMs) {
-          error(`Timeout waiting for ${description} (${elapsed}ms)`);
-          reject(new Error(`Timeout waiting for ${description} (${elapsed}ms`));
-          return;
-        }
-        setTimeout(check, intervalMs);
+        pollTimer = setTimeout(check, intervalMs);
       };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      if (timeoutMs > 0) {
+        timeoutTimer = setTimeout(() => {
+          const message = `Timeout waiting for ${description} (${timeoutMs}ms)`;
+          error(message);
+          finish(reject, new DOMException(message, 'TimeoutError'));
+        }, timeoutMs);
+      }
       check();
     });
   }
   function waitForElement(getter, options = {}) {
     return waitForCondition(() => getter(), options);
   }
-  function safeClick(element) {
+  function safeClick(element, { signal, onSubmitting } = {}) {
+    throwIfAborted(signal);
     if (!isAttached(element) || !isVisible(element)) return false;
     element.focus?.({ preventScroll: true });
+    throwIfAborted(signal);
+    onSubmitting?.();
+    throwIfAborted(signal);
     if (typeof element.click === 'function') {
       element.click();
       return true;
@@ -215,9 +257,11 @@
     element.dispatchEvent(
       new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window })
     );
+    throwIfAborted(signal);
     element.dispatchEvent(
       new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window })
     );
+    throwIfAborted(signal);
     element.dispatchEvent(
       new MouseEvent('click', { bubbles: true, cancelable: true, view: window })
     );
@@ -275,12 +319,12 @@
   function getComposerHost(editor = getComposerEditor()) {
     if (!editor) return null;
     const host =
-      editor.closest(
+      editor.parentElement?.closest(
         'form, [role="form"], [aria-label*="prompt" i], [aria-label*="composer" i], [aria-label*="message" i], [data-testid*="prompt" i], [data-testid*="composer" i]'
       ) ||
       editor.parentElement ||
       null;
-    if (!host || host === editor || editor.contains(host) || host.contains?.(editor)) return null;
+    if (!host || host === editor || !host.contains(editor)) return null;
     if (
       host.isContentEditable ||
       host.matches?.(
@@ -331,6 +375,21 @@
     if (button) log('send button found', button);
     return button;
   }
+  function getGenerationRoots() {
+    const roots = [...document.querySelectorAll('main, [role="main"]')];
+    if (roots.length === 0) return [document.body];
+    const composer = getComposerHost();
+    if (composer && !roots.some((root) => root.contains(composer))) roots.push(composer);
+    return roots;
+  }
+  function isGenerationIndicatorVisible(element) {
+    if (!isAttached(element) || !(element instanceof HTMLElement)) return false;
+    if (element.closest('#pq-panel, .pq-toolbar, nav, aside, [role="navigation"]')) return false;
+    const style = window.getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')
+      return false;
+    return element.getClientRects().length > 0;
+  }
   function findStopButton() {
     const selectors = [
       'button[data-testid="stop-button"]',
@@ -340,21 +399,27 @@
       '[role="button"][aria-label*="Stop" i]',
       '[role="button"][title*="Stop" i]',
     ];
+    const roots = getGenerationRoots();
     for (const selector of selectors) {
-      const button = [...document.querySelectorAll(selector)].find(isActionButtonVisible) || null;
-      if (button) {
-        log('stop button found', button);
-        return button;
+      for (const root of roots) {
+        const button =
+          [...root.querySelectorAll(selector)].find(isGenerationIndicatorVisible) || null;
+        if (button) {
+          log('stop button found', button);
+          return button;
+        }
       }
     }
     return null;
   }
   function hasBusyIndicators() {
-    return [
-      ...document.querySelectorAll(
-        '[aria-busy="true"], [data-loading="true"], [role="progressbar"]'
-      ),
-    ].some(isActionButtonVisible);
+    const selectors =
+      '[data-is-streaming="true"], [data-is-generating="true"], .result-streaming, [aria-busy="true"], [data-loading="true"], [role="progressbar"]';
+    return getGenerationRoots().some(
+      (root) =>
+        (root.matches(selectors) && isGenerationIndicatorVisible(root)) ||
+        [...root.querySelectorAll(selectors)].some(isGenerationIndicatorVisible)
+    );
   }
   function findRetryButton(promptText = null) {
     const selectors = [
@@ -800,6 +865,7 @@
   init_logging();
   var STORAGE_KEY = 'pq-settings';
   var DEFAULT_SETTINGS = {
+    waitForResponse: true,
     autoRetryEnabled: true,
     maxRetries: 1,
     retryLimitAction: 'stop',
@@ -837,203 +903,163 @@
     return loadSettings();
   }
 
+  // AI_Queue/styles/settings.css
+  var settings_default =
+    "#pq-settings-dialog {\n  --pq-settings-muted: color-mix(in srgb, var(--pq-ui-text) 76%, var(--pq-ui-bg));\n  box-sizing: border-box;\n  width: min(480px, calc(100vw - 32px));\n  max-width: none;\n  max-height: calc(100dvh - 32px);\n  margin: auto;\n  padding: 0;\n  border: 1px solid var(--pq-ui-border);\n  border-radius: 16px;\n  background: var(--pq-ui-bg);\n  color: var(--pq-ui-text);\n  box-shadow: 0 20px 60px rgb(0 0 0 / 35%);\n  font: 14px/1.5 ui-sans-serif, system-ui, sans-serif;\n  text-align: left;\n  overflow: hidden;\n  color-scheme: dark;\n  caret-color: var(--pq-ui-accent);\n  accent-color: var(--pq-ui-accent);\n}\n\n#pq-settings-dialog[open] {\n  display: grid;\n  grid-template-rows: auto minmax(0, 1fr) auto;\n}\n\n#pq-settings-dialog::backdrop {\n  background: rgb(0 0 0 / 60%);\n}\n\n#pq-settings-dialog *,\n#pq-settings-dialog *::before,\n#pq-settings-dialog *::after {\n  box-sizing: border-box;\n}\n\n#pq-settings-dialog [hidden] {\n  display: none !important;\n}\n\n#pq-settings-dialog .pq-settings-header {\n  padding: 24px 24px 20px;\n  border-bottom: 1px solid var(--pq-ui-border);\n}\n\n#pq-settings-dialog h2 {\n  margin: 0 0 4px;\n  color: inherit;\n  font: inherit;\n  font-size: 20px;\n  font-weight: 650;\n  line-height: 1.3;\n}\n\n#pq-settings-dialog p {\n  margin: 0;\n}\n\n#pq-settings-dialog #pq-settings-description,\n#pq-settings-dialog .pq-settings-hint {\n  display: block;\n  color: var(--pq-settings-muted);\n  font-size: 13px;\n  font-weight: 400;\n  line-height: 1.5;\n}\n\n#pq-settings-dialog .pq-settings-body {\n  min-height: 0;\n  margin: 0;\n  padding: 0 24px 24px;\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  scrollbar-width: thin;\n  scrollbar-color: var(--pq-ui-btn-border) var(--pq-ui-bg);\n}\n\n#pq-settings-dialog .pq-settings-switch-row {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 24px;\n  min-height: 88px;\n  padding: 20px 0;\n  cursor: pointer;\n}\n\n#pq-settings-dialog .pq-settings-copy {\n  display: block;\n  min-width: 0;\n}\n\n#pq-settings-dialog .pq-settings-label {\n  display: block;\n  margin: 0 0 4px;\n  font-size: 14px;\n  font-weight: 600;\n}\n\n#pq-settings-dialog .pq-settings-retry-row {\n  border-top: 1px solid var(--pq-ui-border);\n}\n\n#pq-settings-dialog .pq-settings-switch-control {\n  display: flex;\n  flex: 0 0 48px;\n  flex-direction: column;\n  align-items: center;\n  gap: 4px;\n}\n\n#pq-settings-dialog .pq-settings-switch {\n  position: relative;\n  display: block;\n  width: 48px;\n  height: 28px;\n}\n\n#pq-settings-dialog .pq-settings-switch input {\n  position: absolute;\n  z-index: 1;\n  inset: 0;\n  width: 100%;\n  height: 100%;\n  margin: 0;\n  opacity: 0;\n  cursor: pointer;\n}\n\n#pq-settings-dialog .pq-settings-track {\n  position: absolute;\n  inset: 0;\n  border: 1px solid color-mix(in srgb, var(--pq-ui-text) 50%, var(--pq-ui-bg));\n  border-radius: 999px;\n  background: var(--pq-ui-btn-bg);\n  transition: background-color 140ms ease-out, border-color 140ms ease-out;\n}\n\n#pq-settings-dialog .pq-settings-track::after {\n  position: absolute;\n  top: 3px;\n  left: 3px;\n  width: 20px;\n  height: 20px;\n  border-radius: 50%;\n  background: var(--pq-ui-text);\n  content: '';\n  transition: transform 140ms ease-out, background-color 140ms ease-out;\n}\n\n#pq-settings-dialog .pq-settings-switch input:checked + .pq-settings-track {\n  border-color: var(--pq-ui-accent);\n  background: var(--pq-ui-accent);\n}\n\n#pq-settings-dialog .pq-settings-switch input:checked + .pq-settings-track::after {\n  background: var(--pq-ui-bg);\n  transform: translateX(20px);\n}\n\n#pq-settings-dialog .pq-settings-switch input:focus-visible + .pq-settings-track,\n#pq-settings-dialog :is(button, select, input[type='number']):focus-visible {\n  outline: 2px solid var(--pq-ui-accent);\n  outline-offset: 3px;\n}\n\n#pq-settings-dialog .pq-settings-switch-state {\n  color: var(--pq-settings-muted);\n  font-size: 12px;\n  line-height: 1.25;\n}\n\n#pq-settings-dialog .pq-settings-notice {\n  margin: -4px 0 20px;\n  color: var(--pq-ui-text);\n  font-size: 13px;\n  line-height: 1.5;\n}\n\n#pq-settings-dialog .pq-settings-retry-options {\n  min-width: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n}\n\n#pq-settings-dialog .pq-settings-retry-options:disabled {\n  opacity: 0.5;\n}\n\n#pq-settings-dialog .pq-settings-number-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 20px;\n  margin-bottom: 20px;\n}\n\n#pq-settings-dialog :is(input[type='number'], select) {\n  min-height: 44px;\n  margin: 0;\n  padding: 10px 12px;\n  border: 1px solid var(--pq-ui-btn-border);\n  border-radius: 8px;\n  background: var(--pq-ui-input-bg);\n  color: var(--pq-ui-text);\n  font: inherit;\n}\n\n#pq-settings-dialog input[type='number'] {\n  flex: 0 0 76px;\n  width: 76px;\n  font-variant-numeric: tabular-nums;\n}\n\n#pq-settings-dialog select {\n  display: block;\n  width: 100%;\n  cursor: pointer;\n}\n\n#pq-settings-dialog :disabled:is(select, input) {\n  cursor: not-allowed;\n}\n\n#pq-settings-dialog #pq-setting-action-description {\n  margin-top: 8px;\n}\n\n#pq-settings-dialog .pq-settings-retry-note {\n  margin-top: 12px;\n}\n\n#pq-settings-dialog .pq-settings-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 16px;\n  padding: 16px 24px;\n  border-top: 1px solid var(--pq-ui-border);\n}\n\n#pq-settings-dialog button {\n  min-width: 76px;\n  min-height: 44px;\n  margin: 0;\n  padding: 10px 20px;\n  border: 1px solid var(--pq-ui-btn-border);\n  border-radius: 8px;\n  background: var(--pq-ui-btn-bg);\n  color: var(--pq-ui-text);\n  font: inherit;\n  font-weight: 600;\n  cursor: pointer;\n}\n\n#pq-settings-dialog button:hover {\n  border-color: var(--pq-ui-accent);\n}\n\n#pq-settings-dialog ::selection {\n  background: var(--pq-ui-accent);\n  color: var(--pq-ui-bg);\n}\n\n#pq-settings-dialog .pq-settings-sr-only {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  padding: 0;\n  overflow: hidden;\n  clip-path: inset(50%);\n  white-space: nowrap;\n}\n\n@media (prefers-color-scheme: light) {\n  #pq-settings-dialog {\n    color-scheme: light;\n  }\n}\n\n@media (max-width: 400px) {\n  #pq-settings-dialog .pq-settings-header {\n    padding: 20px 20px 16px;\n  }\n\n  #pq-settings-dialog .pq-settings-body {\n    padding: 0 20px 20px;\n  }\n\n  #pq-settings-dialog .pq-settings-footer {\n    padding: 12px 20px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  #pq-settings-dialog .pq-settings-track,\n  #pq-settings-dialog .pq-settings-track::after {\n    transition: none;\n  }\n}\n\n@media (forced-colors: active) {\n  #pq-settings-dialog .pq-settings-track {\n    border-color: ButtonText;\n    background: Canvas;\n  }\n\n  #pq-settings-dialog .pq-settings-track::after {\n    background: ButtonText;\n  }\n\n  #pq-settings-dialog .pq-settings-switch input:checked + .pq-settings-track {\n    background: Highlight;\n  }\n\n  #pq-settings-dialog .pq-settings-switch input:checked + .pq-settings-track::after {\n    background: HighlightText;\n  }\n}\n";
+
   // AI_Queue/core/settings-modal.js
-  init_logging();
   function showSettingsModal() {
-    const overlay = document.createElement('div');
-    Object.assign(overlay.style, {
-      position: 'fixed',
-      top: '0',
-      left: '0',
-      width: '100vw',
-      height: '100vh',
-      background: 'rgba(0, 0, 0, 0.5)',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      zIndex: '10002',
-    });
-    const modal = document.createElement('div');
-    Object.assign(modal.style, {
-      background: 'var(--pq-ui-bg)',
-      color: 'var(--pq-ui-text)',
-      padding: '20px',
-      borderRadius: '8px',
-      border: '1px solid var(--pq-ui-border)',
-      boxShadow: '0 4px 12px rgba(0,0,0,0.15)',
-      maxWidth: '400px',
-      width: '90%',
-      fontFamily: 'sans-serif',
-    });
+    const existing = document.querySelector('#pq-settings-dialog');
+    if (existing) {
+      existing.focus();
+      return;
+    }
+    if (!document.querySelector('#pq-settings-styles')) {
+      const style = document.createElement('style');
+      style.id = 'pq-settings-styles';
+      style.textContent = settings_default;
+      document.head.appendChild(style);
+    }
     const settings = loadSettings();
-    const title = document.createElement('h3');
-    title.textContent = 'Queue Settings';
-    Object.assign(title.style, { marginTop: '0', marginBottom: '15px' });
-    const autoRetryDiv = document.createElement('div');
-    Object.assign(autoRetryDiv.style, { marginBottom: '15px' });
-    const autoRetryLabel = document.createElement('label');
-    Object.assign(autoRetryLabel.style, {
-      display: 'flex',
-      alignItems: 'center',
-      gap: '8px',
-      cursor: 'pointer',
-      fontSize: '14px',
-    });
-    const autoRetryCheckbox = document.createElement('input');
-    autoRetryCheckbox.type = 'checkbox';
-    autoRetryCheckbox.id = 'pq-setting-auto-retry';
-    autoRetryCheckbox.checked = settings.autoRetryEnabled;
-    Object.assign(autoRetryCheckbox.style, { cursor: 'pointer' });
-    const autoRetrySpan = document.createElement('span');
-    autoRetrySpan.textContent = 'Enable auto-retry on error';
-    autoRetryLabel.appendChild(autoRetryCheckbox);
-    autoRetryLabel.appendChild(autoRetrySpan);
-    const autoRetryDesc = document.createElement('p');
-    autoRetryDesc.textContent = 'Automatically click retry button when ChatGPT shows an error';
-    Object.assign(autoRetryDesc.style, {
-      fontSize: '12px',
-      opacity: '0.7',
-      marginTop: '4px',
-      marginBottom: '0',
-    });
-    autoRetryDiv.appendChild(autoRetryLabel);
-    autoRetryDiv.appendChild(autoRetryDesc);
-    const maxRetriesDiv = document.createElement('div');
-    Object.assign(maxRetriesDiv.style, { marginBottom: '15px' });
-    const maxRetriesLabel = document.createElement('label');
-    maxRetriesLabel.textContent = 'Max retry attempts:';
-    Object.assign(maxRetriesLabel.style, {
-      display: 'block',
-      fontSize: '14px',
-      marginBottom: '4px',
-    });
-    const maxRetriesInput = document.createElement('input');
-    maxRetriesInput.type = 'number';
-    maxRetriesInput.id = 'pq-setting-max-retries';
-    maxRetriesInput.value = settings.maxRetries;
-    maxRetriesInput.min = '0';
-    maxRetriesInput.max = '10';
-    Object.assign(maxRetriesInput.style, {
-      width: '100%',
-      padding: '6px',
-      border: '1px solid var(--pq-ui-border)',
-      borderRadius: '4px',
-      background: 'var(--pq-ui-input-bg)',
-      color: 'var(--pq-ui-text)',
-      fontSize: '14px',
-    });
-    const maxRetriesDesc = document.createElement('p');
-    maxRetriesDesc.textContent = 'How many times to retry before giving up (0 = disabled)';
-    Object.assign(maxRetriesDesc.style, {
-      fontSize: '12px',
-      opacity: '0.7',
-      marginTop: '4px',
-      marginBottom: '0',
-    });
-    maxRetriesDiv.appendChild(maxRetriesLabel);
-    maxRetriesDiv.appendChild(maxRetriesInput);
-    maxRetriesDiv.appendChild(maxRetriesDesc);
-    const retryActionDiv = document.createElement('div');
-    Object.assign(retryActionDiv.style, { marginBottom: '20px' });
-    const retryActionLabel = document.createElement('label');
-    retryActionLabel.textContent = 'When retry limit reached:';
-    Object.assign(retryActionLabel.style, {
-      display: 'block',
-      fontSize: '14px',
-      marginBottom: '8px',
-    });
-    const retryOptionsDiv = document.createElement('div');
-    Object.assign(retryOptionsDiv.style, {
-      display: 'flex',
-      flexDirection: 'column',
-      gap: '8px',
-    });
-    const stopLabel = document.createElement('label');
-    Object.assign(stopLabel.style, {
-      display: 'flex',
-      alignItems: 'center',
-      gap: '8px',
-      cursor: 'pointer',
-      fontSize: '14px',
-    });
-    const stopRadio = document.createElement('input');
-    stopRadio.type = 'radio';
-    stopRadio.name = 'pq-setting-retry-action';
-    stopRadio.value = 'stop';
-    stopRadio.checked = settings.retryLimitAction === 'stop';
-    Object.assign(stopRadio.style, { cursor: 'pointer' });
-    const stopSpan = document.createElement('span');
-    stopSpan.textContent = 'Stop queue';
-    stopLabel.appendChild(stopRadio);
-    stopLabel.appendChild(stopSpan);
-    const continueLabel = document.createElement('label');
-    Object.assign(continueLabel.style, {
-      display: 'flex',
-      alignItems: 'center',
-      gap: '8px',
-      cursor: 'pointer',
-      fontSize: '14px',
-    });
-    const continueRadio = document.createElement('input');
-    continueRadio.type = 'radio';
-    continueRadio.name = 'pq-setting-retry-action';
-    continueRadio.value = 'continue';
-    continueRadio.checked = settings.retryLimitAction === 'continue';
-    Object.assign(continueRadio.style, { cursor: 'pointer' });
-    const continueSpan = document.createElement('span');
-    continueSpan.textContent = 'Send next prompt, requeue failed';
-    continueLabel.appendChild(continueRadio);
-    continueLabel.appendChild(continueSpan);
-    retryOptionsDiv.appendChild(stopLabel);
-    retryOptionsDiv.appendChild(continueLabel);
-    const retryActionDesc = document.createElement('p');
-    retryActionDesc.textContent = 'What to do when max retries is exceeded';
-    Object.assign(retryActionDesc.style, {
-      fontSize: '12px',
-      opacity: '0.7',
-      marginTop: '4px',
-      marginBottom: '0',
-    });
-    retryActionDiv.appendChild(retryActionLabel);
-    retryActionDiv.appendChild(retryOptionsDiv);
-    retryActionDiv.appendChild(retryActionDesc);
-    const buttonDiv = document.createElement('div');
-    Object.assign(buttonDiv.style, { textAlign: 'right' });
-    const closeBtn = document.createElement('button');
-    closeBtn.id = 'pq-settings-close';
-    closeBtn.textContent = 'Save & Close';
-    Object.assign(closeBtn.style, {
-      padding: '6px 12px',
-      borderRadius: '4px',
-      border: '1px solid var(--pq-ui-btn-border)',
-      background: 'var(--pq-ui-btn-bg)',
-      color: 'var(--pq-ui-text)',
-      cursor: 'pointer',
-    });
-    buttonDiv.appendChild(closeBtn);
-    modal.appendChild(title);
-    modal.appendChild(autoRetryDiv);
-    modal.appendChild(maxRetriesDiv);
-    modal.appendChild(retryActionDiv);
-    modal.appendChild(buttonDiv);
-    overlay.appendChild(modal);
-    document.body.appendChild(overlay);
-    const retryActionRadios = overlay.querySelectorAll('input[name="pq-setting-retry-action"]');
-    const saveAndClose = () => {
-      const newSettings = {
-        autoRetryEnabled: autoRetryCheckbox.checked,
-        maxRetries: Math.max(0, Math.min(10, parseInt(maxRetriesInput.value, 10) || 0)),
-        retryLimitAction: Array.from(retryActionRadios).find((r) => r.checked)?.value || 'stop',
-      };
-      saveSettings(newSettings);
-      document.body.removeChild(overlay);
+    const opener = document.activeElement;
+    const dialog = document.createElement('dialog');
+    dialog.id = 'pq-settings-dialog';
+    dialog.setAttribute('aria-labelledby', 'pq-settings-title');
+    dialog.setAttribute('aria-describedby', 'pq-settings-description');
+    dialog.innerHTML = `
+    <header class="pq-settings-header">
+      <h2 id="pq-settings-title">Queue settings</h2>
+      <p id="pq-settings-description">Applies to all conversations on this site.</p>
+    </header>
+    <form class="pq-settings-body">
+      <label class="pq-settings-switch-row">
+        <span class="pq-settings-copy">
+          <span class="pq-settings-label" id="pq-setting-wait-label">Wait for AI responses</span>
+          <span class="pq-settings-hint" id="pq-setting-wait-description">Send the next prompt only after the current response finishes.</span>
+        </span>
+        <span class="pq-settings-switch-control">
+          <span class="pq-settings-switch">
+            <input id="pq-setting-wait-for-response" type="checkbox" role="switch"
+              aria-labelledby="pq-setting-wait-label"
+              aria-describedby="pq-setting-wait-description pq-setting-wait-warning">
+            <span class="pq-settings-track" aria-hidden="true"></span>
+          </span>
+          <span class="pq-settings-switch-state" aria-hidden="true"></span>
+        </span>
+      </label>
+      <p id="pq-setting-wait-warning" class="pq-settings-notice" hidden>Sends will be attempted immediately. The client may still block them while a response is running.</p>
+      <label class="pq-settings-switch-row pq-settings-retry-row">
+        <span class="pq-settings-copy">
+          <span class="pq-settings-label" id="pq-setting-retry-label">Retry failed prompts</span>
+          <span class="pq-settings-hint" id="pq-setting-retry-description">Try again automatically when a prompt or response fails.</span>
+        </span>
+        <span class="pq-settings-switch-control">
+          <span class="pq-settings-switch">
+            <input id="pq-setting-auto-retry" type="checkbox" role="switch"
+              aria-labelledby="pq-setting-retry-label" aria-describedby="pq-setting-retry-description">
+            <span class="pq-settings-track" aria-hidden="true"></span>
+          </span>
+          <span class="pq-settings-switch-state" aria-hidden="true"></span>
+        </span>
+      </label>
+      <fieldset class="pq-settings-retry-options">
+        <legend class="pq-settings-sr-only">Retry options</legend>
+        <div class="pq-settings-number-row">
+          <label class="pq-settings-copy" for="pq-setting-max-retries">
+            <span class="pq-settings-label" id="pq-setting-attempts-label">Retry attempts</span>
+            <span class="pq-settings-hint" id="pq-setting-attempts-description">Per prompt, from 0 to 10. Set 0 for no retries.</span>
+          </label>
+          <input id="pq-setting-max-retries" type="number" min="0" max="10" step="1"
+            inputmode="numeric" aria-labelledby="pq-setting-attempts-label"
+            aria-describedby="pq-setting-attempts-description">
+        </div>
+        <label class="pq-settings-label" for="pq-setting-retry-action">If retries still fail</label>
+        <select id="pq-setting-retry-action" aria-describedby="pq-setting-action-description">
+          <option value="stop">Stop the queue</option>
+          <option value="continue">Send next prompt; requeue failed</option>
+        </select>
+        <p class="pq-settings-hint" id="pq-setting-action-description"></p>
+      </fieldset>
+      <p class="pq-settings-hint pq-settings-retry-note" id="pq-setting-retry-note" role="status" hidden></p>
+    </form>
+    <footer class="pq-settings-footer">
+      <span class="pq-settings-hint">Changes save automatically.</span>
+      <button id="pq-settings-close" type="button">Done</button>
+    </footer>
+  `;
+    const form = dialog.querySelector('form');
+    const waitInput = dialog.querySelector('#pq-setting-wait-for-response');
+    const retryInput = dialog.querySelector('#pq-setting-auto-retry');
+    const attemptsInput = dialog.querySelector('#pq-setting-max-retries');
+    const actionInput = dialog.querySelector('#pq-setting-retry-action');
+    const retryOptions = dialog.querySelector('fieldset');
+    const retryNote = dialog.querySelector('#pq-setting-retry-note');
+    waitInput.checked = settings.waitForResponse;
+    retryInput.checked = settings.autoRetryEnabled;
+    attemptsInput.value = settings.maxRetries;
+    actionInput.value = settings.retryLimitAction;
+    const updateControls = () => {
+      for (const input of [waitInput, retryInput]) {
+        input
+          .closest('.pq-settings-switch-control')
+          .querySelector('.pq-settings-switch-state').textContent = input.checked ? 'On' : 'Off';
+      }
+      dialog.querySelector('#pq-setting-wait-warning').hidden = waitInput.checked;
+      retryOptions.disabled = !retryInput.checked;
+      retryNote.hidden = retryInput.checked && Number(attemptsInput.value) > 0;
+      retryNote.textContent = retryInput.checked
+        ? 'No retries will run while retry attempts is set to 0.'
+        : 'Turn on retries to change these options.';
+      dialog.querySelector('#pq-setting-action-description').textContent =
+        actionInput.value === 'continue'
+          ? 'Move the failed prompt to the end of the queue, then try the next one.'
+          : 'Stop sending prompts so you can review the error.';
     };
-    closeBtn.addEventListener('click', saveAndClose);
-    overlay.addEventListener('click', (e) => {
-      if (e.target === overlay) {
-        saveAndClose();
+    form.addEventListener('submit', (event) => event.preventDefault());
+    attemptsInput.addEventListener('input', () => {
+      if (attemptsInput.value === '' || !attemptsInput.validity.valid) return;
+      settings.maxRetries = attemptsInput.valueAsNumber;
+      saveSettings(settings);
+      updateControls();
+    });
+    form.addEventListener('change', () => {
+      const attempts = attemptsInput.valueAsNumber;
+      attemptsInput.value = Number.isFinite(attempts)
+        ? Math.max(0, Math.min(10, Math.trunc(attempts)))
+        : settings.maxRetries;
+      Object.assign(settings, {
+        waitForResponse: waitInput.checked,
+        autoRetryEnabled: retryInput.checked,
+        maxRetries: Number(attemptsInput.value),
+        retryLimitAction: actionInput.value,
+      });
+      saveSettings(settings);
+      updateControls();
+    });
+    updateControls();
+    dialog.querySelector('#pq-settings-close').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('click', (event) => {
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      if (
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom
+      ) {
+        dialog.close();
       }
     });
+    dialog.addEventListener(
+      'close',
+      () => {
+        dialog.remove();
+        if (opener?.isConnected) opener.focus({ preventScroll: true });
+      },
+      { once: true }
+    );
+    (document.documentElement || document.body).appendChild(dialog);
+    dialog.showModal();
   }
 
   // AI_Queue/core/panel.js
@@ -1390,39 +1416,47 @@
     if (typeof currentScope === 'string') {
       return {
         chatId: toChatCode(currentScope),
-        groupId: null,
+        pageId: null,
       };
     }
     if (!currentScope || typeof currentScope !== 'object') {
       return {
         chatId: null,
-        groupId: null,
+        pageId: null,
       };
     }
     const chatId = toChatCode(currentScope.chatId || currentScope.chatCode || null);
     const groupId = toChatCode(currentScope.groupId || null);
+    const pageId = toChatCode(currentScope.pageId);
     return {
       chatId,
       groupId,
+      pageId,
     };
   }
-  function resolveScopeKeys(currentScope = null) {
+  function getQueueScopeKey(currentScope = null) {
     const scope = resolveScope(currentScope);
-    const keys = [...new Set([scope.groupId, scope.chatId].filter(Boolean))];
-    return keys.length > 0 ? keys : [GLOBAL_CHAT_KEY];
+    return scope.chatId || scope.pageId || scope.groupId || GLOBAL_CHAT_KEY;
   }
   function hasItemScope(item) {
-    return !!(item?.chatId || item?.chatCode || item?.groupId);
+    return !!(item?.chatId || item?.chatCode || item?.pageId || item?.groupId);
   }
-  function applyScopeToQueuedItems(queue, failedQueue, currentScope = null) {
+  function applyScopeToQueuedItems(queue, failedQueue, currentScope = null, previousScope = null) {
     const scope = resolveScope(currentScope);
-    if (!scope.chatId && !scope.groupId) return false;
+    if (!scope.chatId && !scope.pageId && !scope.groupId) return false;
     let updated = false;
     const applyScope = (item) => {
-      if (!item || hasItemScope(item)) return;
+      if (!item) return;
+      const isDraftItem = previousScope?.pageId && item.pageId === previousScope.pageId;
+      if (hasItemScope(item) && !isDraftItem) return;
       if (scope.chatId) {
         item.chatId = scope.chatId;
         item.chatCode = scope.chatId;
+      }
+      if (scope.pageId) {
+        item.pageId = scope.pageId;
+      } else {
+        delete item.pageId;
       }
       if (scope.groupId) {
         item.groupId = scope.groupId;
@@ -1452,6 +1486,7 @@
     if (!item || typeof item.prompt !== 'string') return null;
     const chatId = toChatCode(item.chatId || item.chatCode || null);
     const groupId = toChatCode(item.groupId || null);
+    const pageId = toChatCode(item.pageId);
     const normalized = {
       id: typeof item.id === 'string' && item.id ? item.id : generateId(),
       prompt: item.prompt,
@@ -1466,6 +1501,9 @@
     }
     if (groupId) {
       normalized.groupId = groupId;
+    }
+    if (pageId) {
+      normalized.pageId = pageId;
     }
     return normalized;
   }
@@ -1489,24 +1527,37 @@
     }
     return normalized;
   }
+  function migrateChatBuckets(buckets) {
+    const chats = emptyChats();
+    const seen = /* @__PURE__ */ new Map();
+    for (const canonical of [true, false]) {
+      for (const [key, bucket] of Object.entries(buckets)) {
+        for (const name of ['items', 'failedItems']) {
+          for (const item of bucket[name]) {
+            const target = item.chatId || item.pageId || item.chatCode || key;
+            if ((target === key) !== canonical) continue;
+            const identity = `${target}:${name}`;
+            if (!seen.has(identity)) seen.set(identity, /* @__PURE__ */ new Set());
+            if (seen.get(identity).has(item.id)) continue;
+            seen.get(identity).add(item.id);
+            chats[target] || (chats[target] = { items: [], failedItems: [] });
+            chats[target][name].push(item);
+          }
+        }
+      }
+    }
+    return chats;
+  }
   function addLegacyItem(chats, item, defaultStatus, bucketName) {
     const normalizedItem = sanitizeItem(item, defaultStatus);
     if (!normalizedItem) return;
-    const chatKey = toChatKey(item?.chatCode);
+    const chatKey = toChatKey(
+      normalizedItem.chatId || normalizedItem.pageId || normalizedItem.groupId
+    );
     if (!chats[chatKey]) {
       chats[chatKey] = { items: [], failedItems: [] };
     }
     chats[chatKey][bucketName].push(normalizedItem);
-  }
-  function mergeUniqueItems(itemsA, itemsB) {
-    const merged = /* @__PURE__ */ new Map();
-    [...(itemsA || []), ...(itemsB || [])].forEach((item) => {
-      if (!item || typeof item.id !== 'string') return;
-      if (!merged.has(item.id)) {
-        merged.set(item.id, { ...item });
-      }
-    });
-    return [...merged.values()];
   }
   function buildLegacyData(parsed) {
     const chats = emptyChats();
@@ -1528,26 +1579,28 @@
   }
   function normalizeData(parsed) {
     if (!parsed || typeof parsed !== 'object') {
-      return { chats: emptyChats() };
+      return { version: 2, chats: emptyChats() };
     }
     if (parsed.chats && typeof parsed.chats === 'object' && !Array.isArray(parsed.chats)) {
+      const buckets = sanitizeChatBuckets(parsed.chats);
       return {
-        chats: sanitizeChatBuckets(parsed.chats),
+        version: 2,
+        chats: parsed.version === 2 ? buckets : migrateChatBuckets(buckets),
       };
     }
-    return buildLegacyData(parsed);
+    return { version: 2, ...buildLegacyData(parsed) };
   }
   function readScopedQueueData(storageKey = 'pq-queue-state') {
     try {
       const stored = localStorage.getItem(storageKey);
       if (!stored) {
-        return { chats: emptyChats() };
+        return { version: 2, chats: emptyChats() };
       }
       const parsed = JSON.parse(stored);
       return normalizeData(parsed);
     } catch (err) {
       error('Failed to read queue storage:', err);
-      return { chats: emptyChats() };
+      return { version: 2, chats: emptyChats() };
     }
   }
   function writeScopedQueueData(storageKey = 'pq-queue-state', data = {}) {
@@ -1558,14 +1611,18 @@
       error('Failed to write queue storage:', err);
     }
   }
-  function saveQueue(queue, failedQueue, storageKey = 'pq-queue-state', currentScope = null) {
+  function saveQueue(
+    queue,
+    failedQueue,
+    storageKey = 'pq-queue-state',
+    currentScope = null,
+    previousScope = null
+  ) {
     try {
       const scope = resolveScope(currentScope);
-      const scopeKeys = resolveScopeKeys(currentScope);
+      const scopeKey = getQueueScopeKey(currentScope);
       const data = readScopedQueueData(storageKey);
-      const existingBuckets = scopeKeys.map(
-        (scopeKey) => data.chats[scopeKey] || { items: [], failedItems: [] }
-      );
+      const existingBucket = data.chats[scopeKey] || { items: [], failedItems: [] };
       const nextItems = sanitizeItems(queue || [], DEFAULT_ITEM_STATUS).map((item) => ({
         ...item,
         ...(scope.chatId
@@ -1575,6 +1632,7 @@
             }
           : {}),
         ...(scope.groupId ? { groupId: scope.groupId } : {}),
+        ...(scope.pageId ? { pageId: scope.pageId } : {}),
       }));
       const nextFailedItems = Array.isArray(failedQueue)
         ? sanitizeItems(failedQueue || [], DEFAULT_FAILED_STATUS).map((item) => ({
@@ -1586,29 +1644,25 @@
                 }
               : {}),
             ...(scope.groupId ? { groupId: scope.groupId } : {}),
+            ...(scope.pageId ? { pageId: scope.pageId } : {}),
           }))
-        : mergeUniqueItems(
-            ...existingBuckets.map((bucket) =>
-              sanitizeItems(bucket.failedItems, DEFAULT_FAILED_STATUS)
-            )
-          );
+        : sanitizeItems(existingBucket.failedItems, DEFAULT_FAILED_STATUS);
       const nextBucket = {
         items: nextItems,
         failedItems: nextFailedItems,
       };
       const nextChats = { ...data.chats };
-      scopeKeys.forEach((scopeKey) => {
-        nextChats[scopeKey] = {
-          items: nextItems.map((item) => ({ ...item })),
-          failedItems: nextFailedItems.map((item) => ({ ...item })),
-        };
-      });
+      if (previousScope?.pageId && scope.chatId) {
+        delete nextChats[getQueueScopeKey(previousScope)];
+      }
+      nextChats[scopeKey] = nextBucket;
       writeScopedQueueData(storageKey, {
+        version: 2,
         chats: nextChats,
       });
       log('queue saved to storage', {
         storageKey,
-        currentChatCode: scopeKeys,
+        currentChatCode: scopeKey,
         visibleItems: nextBucket.items.length,
       });
     } catch (err) {
@@ -1617,20 +1671,17 @@
   }
   function loadQueue(queue, failedQueue, storageKey = 'pq-queue-state', currentScope = null) {
     try {
-      const scopeKeys = resolveScopeKeys(currentScope);
+      const scopeKey = getQueueScopeKey(currentScope);
       const data = readScopedQueueData(storageKey);
-      const buckets = scopeKeys.map(
-        (scopeKey) => data.chats[scopeKey] || { items: [], failedItems: [] }
-      );
-      const visibleQueueItems = mergeUniqueItems(...buckets.map((bucket) => bucket.items));
+      const bucket = data.chats[scopeKey] || { items: [], failedItems: [] };
+      const visibleQueueItems = bucket.items;
       queue.push(...visibleQueueItems.map((item) => ({ ...item })));
       if (Array.isArray(failedQueue)) {
-        const visibleFailedItems = mergeUniqueItems(...buckets.map((bucket) => bucket.failedItems));
-        failedQueue.push(...visibleFailedItems.map((item) => ({ ...item })));
+        failedQueue.push(...bucket.failedItems.map((item) => ({ ...item })));
       }
       log('queue loaded from storage', {
         storageKey,
-        currentChatCode: scopeKeys,
+        currentChatCode: scopeKey,
         visibleItems: visibleQueueItems.length,
       });
     } catch (err) {
@@ -1877,6 +1928,9 @@
     if (chatKey === GLOBAL_CHAT_KEY2) {
       return 'Global Chat';
     }
+    if (chatKey.startsWith('__draft__:')) {
+      return `New chat (${chatKey.slice(10, 18)})`;
+    }
     return chatKey;
   }
   function cloneItem(item) {
@@ -2019,7 +2073,17 @@
     if (fromChatKey === toChatKey2 && normalizedIndex > fromIndex) {
       normalizedIndex -= 1;
     }
-    movedItem.chatCode = toChatCode2(toChatKey2) || void 0;
+    delete movedItem.chatId;
+    delete movedItem.chatCode;
+    delete movedItem.pageId;
+    delete movedItem.groupId;
+    const targetCode = toChatCode2(toChatKey2);
+    if (targetCode?.startsWith('__draft__:')) {
+      movedItem.pageId = targetCode;
+    } else if (targetCode) {
+      movedItem.chatId = targetCode;
+      movedItem.chatCode = targetCode;
+    }
     targetList.splice(normalizedIndex, 0, movedItem);
     if (fromChatKey !== GLOBAL_CHAT_KEY2 && (state.groups[fromChatKey] || []).length === 0) {
       delete state.groups[fromChatKey];
@@ -2235,6 +2299,7 @@
     renderQueue,
     saveQueue: saveQueue2,
     processQueue,
+    stopProcessing,
     openChatManager,
   }) {
     const panel = getPanel();
@@ -2288,7 +2353,7 @@
     }
     startBtn.addEventListener('click', async () => {
       if (queueState.running) {
-        queueState.running = false;
+        stopProcessing?.();
         setStatus(panel, 'Stopped');
         updateStartStopButtons();
         updateToolbarButton(getToolbarButton(), queueState.queue, queueState.running);
@@ -2302,7 +2367,6 @@
       } catch (err) {
         error('Queue processor error:', formatError(err));
       } finally {
-        queueState.running = false;
         updateStartStopButtons();
         updateToolbarButton(getToolbarButton(), queueState.queue, queueState.running);
       }
@@ -2318,8 +2382,18 @@
 
   // AI_Queue/core/generation.js
   init_logging();
+
+  // AI_Queue/core/response-tracking.js
+  var responseActivity = {
+    started: 0,
+    pending: 0,
+    completed: 0,
+    failed: 0,
+    error: '',
+  };
+
+  // AI_Queue/core/generation.js
   init_dom();
-  init_utils();
   var lastGenerationLabel = '';
   function getGenerationState() {
     const editor = getComposerEditor();
@@ -2328,7 +2402,10 @@
     const hasPrompt = !!getEditorText(editor).trim();
     const busyIndicators = hasBusyIndicators();
     const generating = Boolean(
-      stopButton || busyIndicators || (sendButton && sendButton.disabled && hasPrompt)
+      responseActivity.pending > 0 ||
+      stopButton ||
+      busyIndicators ||
+      (sendButton && sendButton.disabled && hasPrompt)
     );
     const label = JSON.stringify({
       generating,
@@ -2349,39 +2426,70 @@
     }
     return { generating, editor, sendButton, stopButton, busyIndicators, hasPrompt };
   }
-  async function waitForIdle({ timeoutMs = 6e4, intervalMs = 200 } = {}) {
-    try {
-      await waitForCondition(
-        async () => {
-          const { generating } = getGenerationState();
-          return !generating;
-        },
-        {
-          timeoutMs,
-          intervalMs,
-          description: 'AI to become idle',
+  async function waitForIdle({ signal, timeoutMs = 0, intervalMs = 200 } = {}) {
+    let idleSince = null;
+    await waitForCondition(
+      () => {
+        if (getGenerationState().generating) {
+          idleSince = null;
+          return false;
         }
-      );
-      await sleep(300);
-    } catch (err) {
-      log('waitForIdle timed out:', formatError(err));
-      await sleep(300);
-    }
+        idleSince ?? (idleSince = Date.now());
+        return Date.now() - idleSince >= 600;
+      },
+      {
+        signal,
+        timeoutMs,
+        intervalMs,
+        description: 'AI to become idle',
+      }
+    );
+    throwIfAborted(signal);
   }
-  async function waitForGenerationStart({ timeoutMs = 8e3, intervalMs = 100 } = {}) {
-    return waitForCondition(() => getGenerationState().generating, {
-      timeoutMs,
-      intervalMs,
-      description: 'Generation to start',
-    });
-  }
-  async function waitForPromptProcessing() {
-    try {
-      await waitForGenerationStart();
-    } catch (err) {
-      log('Generation did not start:', formatError(err));
+  async function waitForPromptProcessing({ signal, baseline = responseActivity.started } = {}) {
+    const startedAt = Date.now();
+    let sawGeneration = false;
+    let idleSince = null;
+    const result = await waitForCondition(
+      () => {
+        const state = getGenerationState();
+        sawGeneration || (sawGeneration = Boolean(state.stopButton || state.busyIndicators));
+        const requestStarted = responseActivity.started > baseline;
+        const requestCompleted = responseActivity.completed > baseline;
+        if (responseActivity.failed > baseline) {
+          return { error: responseActivity.error };
+        }
+        if (
+          requestStarted &&
+          responseActivity.pending === 0 &&
+          !requestCompleted &&
+          !sawGeneration
+        ) {
+          return { error: 'The client did not expose a verifiable response stream.' };
+        }
+        if (!requestStarted && !sawGeneration && Date.now() - startedAt >= 8e3) {
+          return { error: 'No response activity was detected after sending.' };
+        }
+        if (state.generating || (!requestCompleted && !sawGeneration)) {
+          idleSince = null;
+          return false;
+        }
+        idleSince ?? (idleSince = Date.now());
+        return Date.now() - idleSince >= 600;
+      },
+      {
+        signal,
+        timeoutMs: 0,
+        intervalMs: 100,
+        description: 'AI response completion',
+      }
+    );
+    if (result.error) {
+      const error2 = new Error(`${result.error} Queue paused; remaining prompts were not sent.`);
+      error2.name = 'ResponseTrackingError';
+      throw error2;
     }
-    await waitForIdle();
+    throwIfAborted(signal);
   }
 
   // AI_Queue/core/keyboard.js
@@ -2554,7 +2662,7 @@
       restoreScroll();
     }
   }
-  function dispatchEnterKey(target) {
+  function dispatchEnterKey(target, { signal, onSubmitting, onSubmitted } = {}) {
     const eventInit = {
       bubbles: true,
       cancelable: true,
@@ -2564,13 +2672,21 @@
       which: 13,
     };
     for (const type of ['keydown', 'keypress', 'keyup']) {
+      throwIfAborted(signal);
+      if (type === 'keydown') {
+        onSubmitting?.();
+        throwIfAborted(signal);
+      }
       target.dispatchEvent(new KeyboardEvent(type, eventInit));
+      if (type === 'keydown') onSubmitted?.();
     }
   }
-  function setEditorValue(editor, prompt) {
+  function setEditorValue(editor, prompt, { signal } = {}) {
+    throwIfAborted(signal);
     if (!editor) throwError('Editor not found');
     if (!isAttached(editor)) throwError('Editor is detached');
     editor.focus?.({ preventScroll: true });
+    throwIfAborted(signal);
     if ('value' in editor) {
       const setter =
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set ||
@@ -2604,16 +2720,19 @@
     }
     if (editor.isContentEditable) {
       editor.focus?.({ preventScroll: true });
+      throwIfAborted(signal);
       const selection = window.getSelection();
       if (selection) {
         const range = document.createRange();
         range.selectNodeContents(editor);
         selection.removeAllRanges();
         selection.addRange(range);
+        throwIfAborted(signal);
         if (document.execCommand('insertText', false, prompt)) {
           editor.dispatchEvent(new Event('change', { bubbles: true }));
           return;
         }
+        throwIfAborted(signal);
         document.execCommand('delete', false);
       }
       try {
@@ -2631,8 +2750,10 @@
           clearData: () => {},
         };
         Object.defineProperty(pasteEvent, 'clipboardData', { value: mockDataTransfer });
+        throwIfAborted(signal);
         const notCancelled = editor.dispatchEvent(pasteEvent);
         if (notCancelled) {
+          throwIfAborted(signal);
           editor.textContent = prompt;
           editor.dispatchEvent(
             new InputEvent('input', {
@@ -2644,6 +2765,8 @@
           );
         }
       } catch (err) {
+        throwIfAborted(signal);
+        if (err?.name === 'AbortError') throw err;
         editor.textContent = prompt;
         editor.dispatchEvent(
           new InputEvent('input', {
@@ -2659,42 +2782,51 @@
     }
     throwError('Unsupported editor type');
   }
-  async function sendPrompt(prompt) {
+  async function sendPrompt(
+    prompt,
+    { signal, waitForResponse = true, onSubmitting, onSubmitted } = {}
+  ) {
+    throwIfAborted(signal);
+    if (waitForResponse) await waitForIdle({ signal });
     const editor = await waitForElement(() => getComposerEditor(), {
+      signal,
       timeoutMs: 15e3,
       intervalMs: 200,
       description: 'Composer editor',
     });
+    throwIfAborted(signal);
     const scrollTargets = getScrollTargets(editor);
     return withPreservedViewport(async () => {
-      setEditorValue(editor, prompt);
+      throwIfAborted(signal);
+      setEditorValue(editor, prompt, { signal });
+      let sendButton = null;
       try {
-        await waitForCondition(
-          () => {
-            const btn = getSendButton();
-            return btn && !btn.disabled;
-          },
-          {
-            timeoutMs: 5e3,
-            intervalMs: 100,
-            description: 'send button to enable',
-          }
-        );
-        const sendButton = getSendButton();
-        if (sendButton) {
-          safeClick(sendButton);
-          await new Promise((resolve) => setTimeout(resolve, 100));
-          await waitForPromptProcessing();
-          return;
-        }
+        sendButton = await waitForCondition(() => getSendButton(), {
+          signal,
+          timeoutMs: 5e3,
+          intervalMs: 100,
+          description: 'send button to enable',
+        });
       } catch (err) {
+        throwIfAborted(signal);
+        if (err?.name !== 'TimeoutError') throw err;
         error('send button unavailable, falling back to Enter', formatError(err));
       }
-      dispatchEnterKey(editor);
-      if (editor.form && typeof editor.form.requestSubmit === 'function') {
+      throwIfAborted(signal);
+      const baseline = responseActivity.started;
+      if (sendButton && safeClick(sendButton, { signal, onSubmitting })) {
+        onSubmitted?.();
+      } else if (editor.form && typeof editor.form.requestSubmit === 'function') {
+        throwIfAborted(signal);
+        onSubmitting?.();
+        throwIfAborted(signal);
         editor.form.requestSubmit();
+        onSubmitted?.();
+      } else {
+        dispatchEnterKey(editor, { signal, onSubmitting, onSubmitted });
       }
-      await waitForPromptProcessing();
+      if (waitForResponse) await waitForPromptProcessing({ signal, baseline });
+      throwIfAborted(signal);
     }, scrollTargets);
   }
 
@@ -2837,6 +2969,15 @@
       toolbarButtonClass = null,
       maxRetries = 0,
     } = config;
+    let loadedScope = getCurrentScope();
+    let processingController = null;
+    function stopProcessing() {
+      processingController?.abort();
+      processingController = null;
+      queueState.running = false;
+      queueState.awaitingChatScopeSync = false;
+      renderQueue();
+    }
     function createPanel() {
       return createBasePanel(panelTitle, includeFailedQueue);
     }
@@ -2847,6 +2988,8 @@
       const failedList = panel.querySelector('#pq-failed-list');
       const failedTitle = panel.querySelector('#pq-failed-title');
       if (!list) return;
+      const startButton = panel.querySelector('#pq-start');
+      if (startButton) startButton.textContent = queueState.running ? 'Stop Queue' : 'Start Queue';
       while (list.firstChild) {
         list.removeChild(list.firstChild);
       }
@@ -2890,25 +3033,7 @@
             }
           });
         });
-        sendBtn.addEventListener('click', async () => {
-          if (queueState.running || sendBtn.disabled) return;
-          const index = queueState.queue.findIndex((queuedItem) => queuedItem.id === item.id);
-          if (index === -1) return;
-          queueState.queue.splice(index, 1);
-          queueState.recentErrorIds.delete(item.id);
-          sendBtn.disabled = true;
-          saveQueueFn();
-          renderQueue();
-          try {
-            await waitForIdle();
-            await sendPrompt(item.prompt);
-          } catch (err) {
-            queueState.queue.splice(index, 0, item);
-            error('Failed to send queued prompt:', formatError(err));
-            saveQueueFn();
-            renderQueue();
-          }
-        });
+        sendBtn.addEventListener('click', () => processQueue(item.id));
         deleteBtn.addEventListener('click', () => {
           queueState.recentErrorIds.delete(item.id);
           deleteQueueItem(item.id, queueState.queue, renderQueue, saveQueueFn);
@@ -2974,28 +3099,27 @@
         queueState.running
       );
     }
-    function saveQueueFn() {
-      const scope = getCurrentScope();
+    function saveQueueFn(previousScope = null) {
       const queue = queueState.queue;
       const failedQueue = includeFailedQueue ? queueState.failedQueue : null;
-      saveQueue(queue, failedQueue, storageKey, scope);
+      saveQueue(queue, failedQueue, storageKey, loadedScope, previousScope);
       refreshChatManager(storageKey);
     }
-    function syncQueuedItemsToCurrentScope(scope) {
+    function syncQueuedItemsToCurrentScope(scope, previousScope = loadedScope) {
       if (!scope) return false;
       const queue = queueState.queue;
       const failedQueue = includeFailedQueue ? queueState.failedQueue : null;
-      const updated = applyScopeToQueuedItems(queue, failedQueue, scope);
-      if (!updated) return false;
-      saveQueueFn();
-      refreshChatManager(storageKey);
-      return true;
+      const updated = applyScopeToQueuedItems(queue, failedQueue, scope, previousScope);
+      loadedScope = scope;
+      saveQueueFn(previousScope);
+      renderQueue();
+      return updated;
     }
     function loadQueueFn() {
-      const scope = getCurrentScope();
+      loadedScope = getCurrentScope();
       const queue = queueState.queue;
       const failedQueue = includeFailedQueue ? queueState.failedQueue : null;
-      loadQueue(queue, failedQueue, storageKey, scope);
+      loadQueue(queue, failedQueue, storageKey, loadedScope);
     }
     function openChatManager() {
       openChatManagerWindow(
@@ -3004,171 +3128,129 @@
         document.querySelector('#pq-panel')
       );
     }
-    async function processQueue() {
+    async function processQueue(itemId = null) {
       const panel = queryPanel();
-      if (!panel) return;
-      setStatus(panel, 'Running');
-      while (queueState.queue.length > 0 && queueState.running) {
-        await waitForIdle();
-        const nextItem = queueState.queue[0];
-        if (nextItem && queueState.recentErrorIds.has(nextItem.id)) {
-          log('Loop detected: next prompt recently failed, stopping queue');
-          setStatus(panel, 'Loop detected, stopping queue');
-          queueState.running = false;
-          break;
-        }
-        const item = queueState.queue.shift();
-        if (!item || typeof item.prompt !== 'string') {
-          error('Skipping invalid queue item:', item);
-          continue;
-        }
-        const prompt = item.prompt;
-        const beforeScope = getCurrentScope();
-        queueState.awaitingChatScopeSync = !beforeScope;
-        updateToolbarButton(
-          document.querySelector('#pq-toolbar-button'),
-          queueState.queue,
-          queueState.running
-        );
-        renderQueue();
-        setStatus(panel, `Sending: ${prompt.slice(0, 40)}...`);
-        try {
-          await sendPrompt(prompt);
-          const afterScope = getCurrentScope();
-          if (!beforeScope && afterScope) {
-            syncQueuedItemsToCurrentScope(afterScope);
+      if (!panel || processingController) return;
+      const controller = new AbortController();
+      const { signal } = controller;
+      processingController = controller;
+      queueState.running = true;
+      renderQueue();
+      try {
+        while (queueState.running && queueState.queue.length > 0) {
+          const item = itemId
+            ? queueState.queue.find((candidate) => candidate.id === itemId)
+            : queueState.queue[0];
+          if (!item) break;
+          if (queueState.recentErrorIds.has(item.id)) {
+            setStatus(panel, 'Loop detected, stopping queue');
+            queueState.running = false;
+            break;
           }
-          if (afterScope) {
-            queueState.awaitingChatScopeSync = false;
-          }
-          item.attempts = 0;
+          const settings = getSettings();
+          let submitted = false;
+          let failure = null;
           queueState.currentRetryCount = 0;
-          await sleep(2e3);
-          const settings = getSettings();
-          if (settings.autoRetryEnabled && hasErrorState(prompt)) {
-            if (settings.maxRetries <= 0) {
-              log('Max retries is 0, skipping retry logic');
-              return;
-            }
-            queueState.currentRetryCount = 0;
-            while (queueState.currentRetryCount < settings.maxRetries && queueState.running) {
-              queueState.currentRetryCount++;
-              setStatus(
-                panel,
-                `Retrying (${queueState.currentRetryCount}/${settings.maxRetries}): ${prompt.slice(0, 40)}...`
-              );
-              const retryButton = findRetryButton(prompt);
-              if (retryButton) {
-                safeClick(retryButton);
-                await sleep(300);
-                await waitForIdle();
-                await sleep(2e3);
-                if (!hasErrorState(prompt)) {
-                  log('Retry successful');
-                  item.attempts = 0;
-                  queueState.currentRetryCount = 0;
-                  queueState.recentErrorIds.delete(item.id);
-                  break;
+          const onSubmitted = () => {
+            submitted = true;
+            const index = queueState.queue.findIndex((candidate) => candidate.id === item.id);
+            if (index !== -1) queueState.queue.splice(index, 1);
+            saveQueueFn();
+            renderQueue();
+            setStatus(panel, 'Waiting for response');
+          };
+          while (true) {
+            signal.throwIfAborted();
+            const beforeScope = loadedScope;
+            queueState.awaitingChatScopeSync = false;
+            setStatus(
+              panel,
+              queueState.currentRetryCount
+                ? `Retrying (${queueState.currentRetryCount}/${settings.maxRetries})`
+                : 'Waiting to send'
+            );
+            try {
+              if (submitted) {
+                const baseline = responseActivity.started;
+                const retryButton = findRetryButton(item.prompt);
+                if (!retryButton || !safeClick(retryButton)) {
+                  throw new Error('Retry button not available');
                 }
+                if (settings.waitForResponse) await waitForPromptProcessing({ signal, baseline });
               } else {
-                error('Retry button not found');
+                await sendPrompt(item.prompt, {
+                  signal,
+                  waitForResponse: settings.waitForResponse,
+                  onSubmitted,
+                  onSubmitting: () => {
+                    queueState.awaitingChatScopeSync = !beforeScope || !!beforeScope.pageId;
+                  },
+                });
+              }
+              signal.throwIfAborted();
+              const afterScope = getCurrentScope();
+              if ((!beforeScope || beforeScope.pageId) && afterScope && !afterScope.pageId) {
+                syncQueuedItemsToCurrentScope(afterScope, beforeScope);
+              }
+              queueState.awaitingChatScopeSync = false;
+              await sleep(2e3);
+              signal.throwIfAborted();
+              if (!settings.autoRetryEnabled || !hasErrorState(item.prompt)) {
+                failure = null;
+                queueState.recentErrorIds.delete(item.id);
                 break;
               }
+              failure = new Error('AI response failed');
+            } catch (err) {
+              if (signal.aborted) return;
+              failure = err;
+              error('Failed to process queued prompt:', formatError(err));
+              if (err.name === 'ResponseTrackingError') break;
             }
-            if (hasErrorState(prompt) && queueState.currentRetryCount >= settings.maxRetries) {
-              log('Retry limit reached, applying action:', settings.retryLimitAction);
+            const retryLimit = settings.autoRetryEnabled ? settings.maxRetries : maxRetries;
+            if (queueState.currentRetryCount >= retryLimit) break;
+            queueState.currentRetryCount++;
+          }
+          signal.throwIfAborted();
+          if (failure) {
+            const trackingFailed = failure.name === 'ResponseTrackingError';
+            if (submitted && !trackingFailed) {
               queueState.recentErrorIds.add(item.id);
               if (queueState.recentErrorIds.size > 5) {
-                const firstId = queueState.recentErrorIds.values().next().value;
-                queueState.recentErrorIds.delete(firstId);
-              }
-              if (settings.retryLimitAction === 'stop') {
-                setStatus(panel, 'Retry limit reached, stopping queue');
-                queueState.running = false;
-                if (includeFailedQueue) {
-                  queueState.failedQueue.push(item);
-                }
-              } else if (settings.retryLimitAction === 'continue') {
-                setStatus(panel, 'Retry limit reached, continuing with next');
-                queueState.queue.push(item);
+                queueState.recentErrorIds.delete(queueState.recentErrorIds.values().next().value);
               }
             }
-          }
-        } catch (err) {
-          queueState.awaitingChatScopeSync = false;
-          error('Failed to send prompt:', formatError(err));
-          const settings = getSettings();
-          if (settings.autoRetryEnabled && settings.maxRetries > 0) {
-            queueState.currentRetryCount = 0;
-            while (queueState.currentRetryCount < settings.maxRetries && queueState.running) {
-              queueState.currentRetryCount++;
+            item.attempts = queueState.currentRetryCount;
+            if (submitted && !trackingFailed && settings.retryLimitAction === 'continue') {
+              queueState.queue.push(item);
+            } else {
+              if (submitted && includeFailedQueue && !trackingFailed) {
+                item.status = 'failed';
+                queueState.failedQueue.push(item);
+              }
+              queueState.running = false;
               setStatus(
                 panel,
-                `Retrying (${queueState.currentRetryCount}/${settings.maxRetries}): ${prompt.slice(0, 40)}...`
+                trackingFailed
+                  ? 'Cannot confirm response completion; queue paused'
+                  : 'Send failed; queue stopped'
               );
-              try {
-                await sendPrompt(prompt);
-                const afterScope = getCurrentScope();
-                if (!beforeScope && afterScope) {
-                  syncQueuedItemsToCurrentScope(afterScope);
-                }
-                if (afterScope) {
-                  queueState.awaitingChatScopeSync = false;
-                }
-                item.attempts = 0;
-                queueState.currentRetryCount = 0;
-                queueState.recentErrorIds.delete(item.id);
-                log('Retry successful after send error');
-                break;
-              } catch (retryErr) {
-                error('Retry attempt failed:', formatError(retryErr));
-                await sleep(1e3);
-              }
-            }
-            if (queueState.currentRetryCount >= settings.maxRetries) {
-              log(
-                'Retry limit reached after send errors, applying action:',
-                settings.retryLimitAction
-              );
-              queueState.recentErrorIds.add(item.id);
-              if (queueState.recentErrorIds.size > 5) {
-                const firstId = queueState.recentErrorIds.values().next().value;
-                queueState.recentErrorIds.delete(firstId);
-              }
-              if (settings.retryLimitAction === 'stop') {
-                setStatus(panel, 'Retry limit reached, stopping queue');
-                queueState.running = false;
-                if (includeFailedQueue) {
-                  queueState.failedQueue.push(item);
-                }
-              } else if (settings.retryLimitAction === 'continue') {
-                setStatus(panel, 'Retry limit reached, continuing with next');
-                queueState.queue.push(item);
-              }
-            }
-          } else if (maxRetries > 0) {
-            item.status = 'failed';
-            item.attempts = (item.attempts || 0) + 1;
-            if (item.attempts < maxRetries) {
-              item.status = 'queued';
-              queueState.queue.push(item);
-            } else if (includeFailedQueue) {
-              queueState.failedQueue.push(item);
             }
           }
+          saveQueueFn();
+          renderQueue();
+          if (itemId) break;
         }
-        if (beforeScope) {
+        if (queueState.running) setStatus(panel, 'Finished');
+      } finally {
+        if (processingController === controller) {
+          processingController = null;
+          queueState.running = false;
           queueState.awaitingChatScopeSync = false;
+          if (signal.aborted) setStatus(panel, 'Stopped');
+          renderQueue();
         }
-        saveQueueFn();
       }
-      setStatus(panel, queueState.running ? 'Finished' : 'Stopped');
-      queueState.running = false;
-      updateToolbarButton(
-        document.querySelector('#pq-toolbar-button'),
-        queueState.queue,
-        queueState.running
-      );
     }
     function ensureToolbarButton() {
       ensureToolbarStyles();
@@ -3212,7 +3294,7 @@
       includeFailedQueue,
       getCurrentScope,
       createItem(text) {
-        const scope = getCurrentScope();
+        const scope = loadedScope;
         const baseItem = {
           id: crypto.randomUUID(),
           prompt: text,
@@ -3230,6 +3312,9 @@
           if (scope.groupId) {
             baseItem.groupId = scope.groupId;
           }
+          if (scope.pageId) {
+            baseItem.pageId = scope.pageId;
+          }
         }
         return baseItem;
       },
@@ -3238,6 +3323,8 @@
       saveQueue: saveQueueFn,
       loadQueue: loadQueueFn,
       processQueue,
+      stopProcessing,
+      syncQueuedItemsToCurrentScope,
       setupPanelControls,
       setupPanelDrag,
       ensureToolbarButton,
@@ -3258,6 +3345,7 @@
     log('AI_Queue running', true);
     const storageKey = provider.storageKey;
     const syncFromStorage = () => {
+      provider.stopProcessing?.();
       resetQueueState({ includeFailedQueue: !!provider.includeFailedQueue });
       provider.loadQueue?.();
       provider.renderQueue?.();
@@ -3271,31 +3359,19 @@
       const getScope = provider.getCurrentScope;
       const previousScope = typeof getScope === 'function' ? getScope(previousUrl) : null;
       const currentScope = typeof getScope === 'function' ? getScope(currentUrl) : null;
-      if (
-        queueState.running &&
-        queueState.awaitingChatScopeSync &&
-        !previousScope &&
-        currentScope
-      ) {
-        const updated = applyScopeToQueuedItems(
-          queueState.queue,
-          queueState.failedQueue,
-          currentScope
-        );
-        if (updated) {
-          provider.saveQueue?.();
-          provider.renderQueue?.();
-          provider.ensureToolbarButton?.();
-          if (storageKey) {
-            refreshChatManager(storageKey);
-          }
-        }
+      if (getQueueScopeKey(previousScope) === getQueueScopeKey(currentScope)) return;
+      const isNewConversation =
+        (!previousScope || previousScope.pageId) && currentScope && !currentScope.pageId;
+      if (queueState.running && queueState.awaitingChatScopeSync && isNewConversation) {
+        provider.syncQueuedItemsToCurrentScope?.(currentScope, previousScope);
         queueState.awaitingChatScopeSync = false;
         return;
       }
-      if (queueState.running) {
-        queueState.running = false;
-      }
+      provider.stopProcessing?.();
+      const input = document.querySelector('#pq-input');
+      const addButton = document.querySelector('#pq-add');
+      if (input) input.value = '';
+      if (addButton) addButton.textContent = 'Add To Queue';
       syncFromStorage();
     };
     syncFromStorage();
@@ -3305,6 +3381,7 @@
       renderQueue: provider.renderQueue,
       saveQueue: provider.saveQueue,
       processQueue: provider.processQueue,
+      stopProcessing: provider.stopProcessing,
       openChatManager: provider.openChatManager,
     });
     provider.setupPanelDrag?.();
@@ -3315,6 +3392,12 @@
       window.addEventListener('storage', (event) => {
         if (event.storageArea !== localStorage) return;
         if (event.key !== storageKey) return;
+        const scopeKey = getQueueScopeKey(provider.getCurrentScope?.());
+        try {
+          const oldBucket = JSON.parse(event.oldValue || '{}').chats?.[scopeKey];
+          const newBucket = JSON.parse(event.newValue || '{}').chats?.[scopeKey];
+          if (JSON.stringify(oldBucket) === JSON.stringify(newBucket)) return;
+        } catch {}
         syncFromStorage();
       });
     }
@@ -3326,6 +3409,7 @@
           renderQueue: provider.renderQueue,
           saveQueue: provider.saveQueue,
           processQueue: provider.processQueue,
+          stopProcessing: provider.stopProcessing,
           openChatManager: provider.openChatManager,
         }),
       () => {
@@ -3343,6 +3427,7 @@
           renderQueue: provider.renderQueue,
           saveQueue: provider.saveQueue,
           processQueue: provider.processQueue,
+          stopProcessing: provider.stopProcessing,
           openChatManager: provider.openChatManager,
         }),
       () => {
@@ -3393,8 +3478,18 @@
     maxRetries: 3,
     toolbarButtonClass: 'pq-toolbar',
   });
-  if (shouldBootstrapProvider() && DOMAINS.includes(globalThis.location?.hostname.toLowerCase())) {
-    bootstrapQueueApp(geminiProvider);
+  var bootstrap = () => {
+    if (
+      shouldBootstrapProvider() &&
+      DOMAINS.includes(globalThis.location?.hostname.toLowerCase())
+    ) {
+      bootstrapQueueApp(geminiProvider);
+    }
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootstrap, { once: true });
+  } else {
+    bootstrap();
   }
 })();
 //# sourceMappingURL=gemini.user.js.map

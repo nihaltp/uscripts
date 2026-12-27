@@ -1,13 +1,14 @@
-import { log, formatError } from './logging.js';
+import { log } from './logging.js';
+import { responseActivity } from './response-tracking.js';
 import {
   findStopButton,
   getComposerEditor,
   getEditorText,
   getSendButton,
   hasBusyIndicators,
+  throwIfAborted,
   waitForCondition,
 } from './dom.js';
-import { sleep } from './utils.js';
 
 let lastGenerationLabel = '';
 
@@ -18,6 +19,7 @@ export function getGenerationState() {
   const hasPrompt = !!getEditorText(editor).trim();
   const busyIndicators = hasBusyIndicators();
   const generating = Boolean(
+    responseActivity.pending > 0 ||
     stopButton || busyIndicators || (sendButton && sendButton.disabled && hasPrompt)
   );
 
@@ -48,30 +50,31 @@ export function isGenerating() {
 }
 
 // Wait for idle
-export async function waitForIdle({ timeoutMs = 60000, intervalMs = 200 } = {}) {
-  try {
-    await waitForCondition(
-      async () => {
-        const { generating } = getGenerationState();
-        return !generating;
-      },
-      {
-        timeoutMs,
-        intervalMs,
-        description: 'AI to become idle',
+export async function waitForIdle({ signal, timeoutMs = 0, intervalMs = 200 } = {}) {
+  let idleSince = null;
+  await waitForCondition(
+    () => {
+      if (getGenerationState().generating) {
+        idleSince = null;
+        return false;
       }
-    );
-
-    await sleep(300);
-  } catch (err) {
-    log('waitForIdle timed out:', formatError(err));
-    await sleep(300);
-  }
+      idleSince ??= Date.now();
+      return Date.now() - idleSince >= 600;
+    },
+    {
+      signal,
+      timeoutMs,
+      intervalMs,
+      description: 'AI to become idle',
+    }
+  );
+  throwIfAborted(signal);
 }
 
 // Wait for generation start
-export async function waitForGenerationStart({ timeoutMs = 8000, intervalMs = 100 } = {}) {
+export async function waitForGenerationStart({ signal, timeoutMs = 8000, intervalMs = 100 } = {}) {
   return waitForCondition(() => getGenerationState().generating, {
+    signal,
     timeoutMs,
     intervalMs,
     description: 'Generation to start',
@@ -79,12 +82,48 @@ export async function waitForGenerationStart({ timeoutMs = 8000, intervalMs = 10
 }
 
 // Wait for prompt processing
-export async function waitForPromptProcessing() {
-  try {
-    await waitForGenerationStart();
-  } catch (err) {
-    log('Generation did not start:', formatError(err));
-  }
+export async function waitForPromptProcessing({
+  signal,
+  baseline = responseActivity.started,
+} = {}) {
+  const startedAt = Date.now();
+  let sawGeneration = false;
+  let idleSince = null;
 
-  await waitForIdle();
+  const result = await waitForCondition(() => {
+    const state = getGenerationState();
+    sawGeneration ||= Boolean(state.stopButton || state.busyIndicators);
+    const requestStarted = responseActivity.started > baseline;
+    const requestCompleted = responseActivity.completed > baseline;
+
+    if (responseActivity.failed > baseline) {
+      return { error: responseActivity.error };
+    }
+    if (requestStarted && responseActivity.pending === 0 &&
+        !requestCompleted && !sawGeneration) {
+      return { error: 'The client did not expose a verifiable response stream.' };
+    }
+    if (!requestStarted && !sawGeneration && Date.now() - startedAt >= 8000) {
+      return { error: 'No response activity was detected after sending.' };
+    }
+
+    if (state.generating || (!requestCompleted && !sawGeneration)) {
+      idleSince = null;
+      return false;
+    }
+    idleSince ??= Date.now();
+    return Date.now() - idleSince >= 600;
+  }, {
+    signal,
+    timeoutMs: 0,
+    intervalMs: 100,
+    description: 'AI response completion',
+  });
+
+  if (result.error) {
+    const error = new Error(`${result.error} Queue paused; remaining prompts were not sent.`);
+    error.name = 'ResponseTrackingError';
+    throw error;
+  }
+  throwIfAborted(signal);
 }

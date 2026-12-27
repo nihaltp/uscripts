@@ -19,6 +19,9 @@ function chatLabel(chatKey) {
   if (chatKey === GLOBAL_CHAT_KEY) {
     return 'Global Chat';
   }
+  if (chatKey.startsWith('__draft__:')) {
+    return `New chat (${chatKey.slice(10, 18)})`;
+  }
   return chatKey;
 }
 
@@ -199,7 +202,17 @@ function moveByDrop(state, fromChatKey, itemId, toChatKey, toIndex) {
     normalizedIndex -= 1;
   }
 
-  movedItem.chatCode = toChatCode(toChatKey) || undefined;
+  delete movedItem.chatId;
+  delete movedItem.chatCode;
+  delete movedItem.pageId;
+  delete movedItem.groupId;
+  const targetCode = toChatCode(toChatKey);
+  if (targetCode?.startsWith('__draft__:')) {
+    movedItem.pageId = targetCode;
+  } else if (targetCode) {
+    movedItem.chatId = targetCode;
+    movedItem.chatCode = targetCode;
+  }
   targetList.splice(normalizedIndex, 0, movedItem);
 
   if (fromChatKey !== GLOBAL_CHAT_KEY && (state.groups[fromChatKey] || []).length === 0) {
